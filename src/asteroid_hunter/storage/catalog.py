@@ -10,6 +10,7 @@ from typing import Any
 import duckdb
 
 from asteroid_hunter.storage.schema import (
+    MIGRATIONS_SQL,
     SCHEMA_SQL,
     CandidateRecord,
     LaunchWindowRecord,
@@ -33,6 +34,8 @@ class CatalogStore:
 
     def _init_schema(self) -> None:
         self.conn.execute(SCHEMA_SQL)
+        for stmt in MIGRATIONS_SQL:
+            self.conn.execute(stmt)
 
     def close(self) -> None:
         self.conn.close()
@@ -364,19 +367,23 @@ class CatalogStore:
         sql = """
         INSERT OR REPLACE INTO mining_prospects (
             designation, fullname, resource_tier, tax_class, albedo_pv, diameter_m,
-            rot_period_hr, density_kg_m3, radar_albedo, orbit_condition_code,
-            h_mag, a_au, e, inc_deg, earth_moid_au,
+            rot_period_hr, density_kg_m3, radar_albedo, radar_cpr, radar_metal_confirmed,
+            orbit_condition_code, h_mag, a_au, e, inc_deg, earth_moid_au,
             composition_confidence, resource_value_score, accessibility_score,
-            feasibility_score, mining_score, best_dv_km_s, best_launch_utc,
-            best_arrive_utc, best_tof_days, best_c3_km2_s2, best_dv_source,
+            feasibility_score, mining_score, metals_score, water_score,
+            best_dv_km_s, sh_dv_km_s, best_launch_utc, best_arrive_utc,
+            best_tof_days, best_c3_km2_s2, best_dv_source,
             n_viable_trajectories, synodic_period_yr, water_mass_frac_pct,
-            metal_mass_frac_pct, total_mass_tonnes, est_water_tonnes,
-            est_metal_tonnes, spin_feasibility, has_jwst_spectrum,
+            metal_mass_frac_pct, pgm_ppm_nom, pgm_ppm_low, pgm_ppm_high,
+            total_mass_tonnes, est_water_tonnes, est_metal_tonnes,
+            est_nickel_tonnes, est_cobalt_tonnes, est_pgm_tonnes,
+            spin_feasibility, has_jwst_spectrum,
             next_obs_window, radar_obs_window, evidence_summary,
             references_json, caveats_json, porkchop_json, updated_utc
         ) VALUES (
-            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?
         )
         """
         rows = [
@@ -390,6 +397,8 @@ class CatalogStore:
                 r.rot_period_hr,
                 r.density_kg_m3,
                 r.radar_albedo,
+                r.radar_cpr,
+                r.radar_metal_confirmed,
                 r.orbit_condition_code,
                 r.h_mag,
                 r.a_au,
@@ -401,7 +410,10 @@ class CatalogStore:
                 r.accessibility_score,
                 r.feasibility_score,
                 r.mining_score,
+                r.metals_score,
+                r.water_score,
                 r.best_dv_km_s,
+                r.sh_dv_km_s,
                 r.best_launch_utc,
                 r.best_arrive_utc,
                 r.best_tof_days,
@@ -411,9 +423,15 @@ class CatalogStore:
                 r.synodic_period_yr,
                 r.water_mass_frac_pct,
                 r.metal_mass_frac_pct,
+                r.pgm_ppm_nom,
+                r.pgm_ppm_low,
+                r.pgm_ppm_high,
                 r.total_mass_tonnes,
                 r.est_water_tonnes,
                 r.est_metal_tonnes,
+                r.est_nickel_tonnes,
+                r.est_cobalt_tonnes,
+                r.est_pgm_tonnes,
                 r.spin_feasibility,
                 r.has_jwst_spectrum,
                 r.next_obs_window,
@@ -435,6 +453,7 @@ class CatalogStore:
         resource_tier: str | None = None,
         max_dv_km_s: float | None = None,
         min_confidence: float = 0.0,
+        profile: str = "balanced",
         limit: int = 200,
     ) -> list[MiningProspectRecord]:
         clauses = ["composition_confidence >= ?"]
@@ -446,10 +465,14 @@ class CatalogStore:
             clauses.append("(best_dv_km_s IS NOT NULL AND best_dv_km_s <= ?)")
             params.append(max_dv_km_s)
         where = " AND ".join(clauses)
+        order_col = {
+            "metals": "metals_score",
+            "water": "water_score",
+        }.get(profile.lower(), "mining_score")
         query = f"""
             SELECT * FROM mining_prospects
             WHERE {where}
-            ORDER BY mining_score DESC, composition_confidence DESC
+            ORDER BY {order_col} DESC, composition_confidence DESC
             LIMIT ?
         """
         params.append(limit)

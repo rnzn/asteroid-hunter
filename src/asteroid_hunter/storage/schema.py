@@ -166,6 +166,8 @@ class MiningProspectRecord(BaseModel):
     rot_period_hr: float | None = None
     density_kg_m3: float | None = None
     radar_albedo: float | None = None
+    radar_cpr: float | None = None
+    radar_metal_confirmed: bool = False
     orbit_condition_code: int | None = None
     h_mag: float | None = None
     a_au: float | None = None
@@ -177,7 +179,10 @@ class MiningProspectRecord(BaseModel):
     accessibility_score: float = 0.0
     feasibility_score: float = 0.0
     mining_score: float = 0.0
+    metals_score: float = 0.0
+    water_score: float = 0.0
     best_dv_km_s: float | None = None
+    sh_dv_km_s: float | None = None
     best_launch_utc: str | None = None
     best_arrive_utc: str | None = None
     best_tof_days: float | None = None
@@ -187,9 +192,15 @@ class MiningProspectRecord(BaseModel):
     synodic_period_yr: float | None = None
     water_mass_frac_pct: float = 0.0
     metal_mass_frac_pct: float = 0.0
+    pgm_ppm_nom: float = 0.0
+    pgm_ppm_low: float = 0.0
+    pgm_ppm_high: float = 0.0
     total_mass_tonnes: float | None = None
     est_water_tonnes: float | None = None
     est_metal_tonnes: float | None = None
+    est_nickel_tonnes: float | None = None
+    est_cobalt_tonnes: float | None = None
+    est_pgm_tonnes: float | None = None
     spin_feasibility: str = "UNKNOWN"
     has_jwst_spectrum: bool = False
     next_obs_window: str | None = None
@@ -327,6 +338,8 @@ CREATE TABLE IF NOT EXISTS mining_prospects (
     rot_period_hr DOUBLE,
     density_kg_m3 DOUBLE,
     radar_albedo DOUBLE,
+    radar_cpr DOUBLE,
+    radar_metal_confirmed BOOLEAN DEFAULT FALSE,
     orbit_condition_code INTEGER,
     h_mag DOUBLE,
     a_au DOUBLE,
@@ -338,7 +351,10 @@ CREATE TABLE IF NOT EXISTS mining_prospects (
     accessibility_score DOUBLE NOT NULL,
     feasibility_score DOUBLE NOT NULL,
     mining_score DOUBLE NOT NULL,
+    metals_score DOUBLE DEFAULT 0.0,
+    water_score DOUBLE DEFAULT 0.0,
     best_dv_km_s DOUBLE,
+    sh_dv_km_s DOUBLE,
     best_launch_utc VARCHAR,
     best_arrive_utc VARCHAR,
     best_tof_days DOUBLE,
@@ -348,9 +364,15 @@ CREATE TABLE IF NOT EXISTS mining_prospects (
     synodic_period_yr DOUBLE,
     water_mass_frac_pct DOUBLE,
     metal_mass_frac_pct DOUBLE,
+    pgm_ppm_nom DOUBLE DEFAULT 0.0,
+    pgm_ppm_low DOUBLE DEFAULT 0.0,
+    pgm_ppm_high DOUBLE DEFAULT 0.0,
     total_mass_tonnes DOUBLE,
     est_water_tonnes DOUBLE,
     est_metal_tonnes DOUBLE,
+    est_nickel_tonnes DOUBLE,
+    est_cobalt_tonnes DOUBLE,
+    est_pgm_tonnes DOUBLE,
     spin_feasibility VARCHAR,
     has_jwst_spectrum BOOLEAN,
     next_obs_window VARCHAR,
@@ -362,4 +384,18 @@ CREATE TABLE IF NOT EXISTS mining_prospects (
     updated_utc VARCHAR NOT NULL
 );
 """
+
+MIGRATIONS_SQL = (
+    "ALTER TABLE mining_prospects ADD COLUMN IF NOT EXISTS radar_cpr DOUBLE",
+    "ALTER TABLE mining_prospects ADD COLUMN IF NOT EXISTS radar_metal_confirmed BOOLEAN DEFAULT FALSE",
+    "ALTER TABLE mining_prospects ADD COLUMN IF NOT EXISTS metals_score DOUBLE DEFAULT 0.0",
+    "ALTER TABLE mining_prospects ADD COLUMN IF NOT EXISTS water_score DOUBLE DEFAULT 0.0",
+    "ALTER TABLE mining_prospects ADD COLUMN IF NOT EXISTS sh_dv_km_s DOUBLE",
+    "ALTER TABLE mining_prospects ADD COLUMN IF NOT EXISTS pgm_ppm_nom DOUBLE DEFAULT 0.0",
+    "ALTER TABLE mining_prospects ADD COLUMN IF NOT EXISTS pgm_ppm_low DOUBLE DEFAULT 0.0",
+    "ALTER TABLE mining_prospects ADD COLUMN IF NOT EXISTS pgm_ppm_high DOUBLE DEFAULT 0.0",
+    "ALTER TABLE mining_prospects ADD COLUMN IF NOT EXISTS est_nickel_tonnes DOUBLE",
+    "ALTER TABLE mining_prospects ADD COLUMN IF NOT EXISTS est_cobalt_tonnes DOUBLE",
+    "ALTER TABLE mining_prospects ADD COLUMN IF NOT EXISTS est_pgm_tonnes DOUBLE",
+)
 

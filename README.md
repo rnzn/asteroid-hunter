@@ -23,19 +23,19 @@ pytest -v
 # Run Aim 1 end-to-end live demo (JPL Scout + MPC NEOCP + Fink LSST + MAST + synthetic JWST/Roman)
 asteroid-hunter demo-live --output-html outputs/vetting_report.html
 
-# Run Aim 2 live mining prospecting scan (NASA JPL NHATS + SBDB + IMCCE SsODNet + MAST JWST + 2027-2036 Lambert)
-asteroid-hunter scan-mining --output-html outputs/mining_report.html
+# Run Aim 2 full 1,394-NEO mining scan (Balanced, Metals/PGM, or Water profile)
+asteroid-hunter scan-mining --profile metals --output-html outputs/mining_report.html
 
 # Launch local interactive FastAPI server (Aim 1 at /, Aim 2 mining dashboard at /mining)
 asteroid-hunter serve --port 8080
 ```
 
-## Aim 2: Asteroid Mining Prospecting
+## Aim 2: Multi-Commodity Asteroid Mining Prospecting
 
-`asteroid-hunter scan-mining` cross-matches NASA JPL **NHATS** accessible NEOs against **SBDB** physical/spectral parameters, **IMCCE SsODNet Datacloud** peer-reviewed literature (majority-vote taxonomy, albedo, bulk density, rotation period), and **STScI MAST** public **JWST** spectra, then computes 2027–2036 Earth-to-asteroid rendezvous launch windows and Δv porkchop grids using a universal-variable 2-body Lambert solver.
+`asteroid-hunter scan-mining` screens **all ~1,394 physically/spectrally characterized SBDB NEOs** (via analytical Shoemaker–Helin $\Delta v$) alongside NASA JPL **NHATS** (`dv <= 10 km/s`), then deeply enriches 100% of all `X`/`M`/`E`/`P`-tagged NEOs plus top carbonaceous, silicate, and radar benchmarks via **IMCCE SsODNet Datacloud** (majority-vote taxonomy, albedo, bulk density, spin, and **Arecibo/Goldstone planetary radar `OC` cross-section $\rightarrow \hat{\sigma}_{OC}$ & circular polarization ratio $\mu_c$**) and **STScI MAST** public **JWST** spectra, computing 2027–2036 Lambert launch windows and 2D porkchop grids.
 
-- **Explicit X-complex disambiguation:** separates dark carbonaceous P-types ($p_V < 0.085$), moderate-albedo M-metallic candidates ($0.085 \le p_V \le 0.30$), and bright E-enstatite bodies ($p_V > 0.30$), while flagging uncharacterized low-Δv targets honestly as `NEEDS_RECON`.
-- **Transparent 0–100 score:** Accessibility / Δv (0–35) + Resource Value (0–30) + Composition Credibility (0–25) + Spin/Size/Orbit Feasibility (0–10).
+- **Planetary radar & optical disambiguation:** separates radar-confirmed metallic cores ($\hat{\sigma}_{OC} \ge 0.28, \mu_c \le 0.35$, e.g. `6178 1986 DA`) from coherent-backscatter E-type enstatites ($\mu_c \ge 0.55$, e.g. `3103 Eger`) and dark carbonaceous P-types ($p_V < 0.085$), while flagging uncharacterized low-$\Delta v$ targets honestly as `NEEDS_RECON`.
+- **Dedicated commodity profiles:** switch instantly between **Balanced**, **Metals & PGM Ore** (meteorite-calibrated Pt/Pd/Ir/Rh ppm + Ni/Co assays), and **Water / Propellant Depot** rankings via `--profile` or the interactive dashboard toggle.
 
 ## Hardware Scaling
 

@@ -243,6 +243,45 @@ def synodic_period_years(a_au: float) -> float | None:
     return round(1.0 / diff, 2)
 
 
+def shoemaker_helin_dv(a_au: float, e: float, inc_deg: float) -> float | None:
+    """Fast analytical Earth-LEO to asteroid rendezvous delta-v (km/s) via Shoemaker & Helin (1978).
+
+    Ideal for screening all ~1,400+ characterized NEOs in milliseconds before running exact
+    2027-2036 Lambert trajectory optimization on the top candidates.
+    """
+    if a_au <= 0.1 or not (0.0 <= e < 0.99):
+        return None
+    v_earth = 29.7847  # km/s
+    q = a_au * (1.0 - e)
+    Q = a_au * (1.0 + e)
+    inc = math.radians(inc_deg)
+
+    # Transfer orbit from 1 AU to aphelion Q (or perihelion q if Q < 1)
+    if Q >= 1.0:
+        a_t = 0.5 * (1.0 + Q)
+        # Departure at 1 AU with partial plane change (1/3 of inclination)
+        u_t = math.sqrt(max(0.0, 3.0 - 1.0 / a_t - 2.0 * math.sqrt(a_t * (1.0 - ((Q - 1.0) / (Q + 1.0)) ** 2)) * math.cos(inc / 3.0)))
+        v_inf_dep = u_t * v_earth
+        # Arrival at aphelion Q with remaining plane change (2/3 of inclination)
+        v_tr_arr = v_earth * math.sqrt(max(0.0, 2.0 / Q - 1.0 / a_t))
+        v_ast_arr = v_earth * math.sqrt(max(0.0, 2.0 / Q - 1.0 / a_au))
+        dv_arr = math.sqrt(
+            max(0.0, v_tr_arr**2 + v_ast_arr**2 - 2.0 * v_tr_arr * v_ast_arr * math.cos(2.0 * inc / 3.0))
+        )
+    else:
+        a_t = 0.5 * (1.0 + q)
+        u_t = math.sqrt(max(0.0, 3.0 - 1.0 / a_t - 2.0 * math.sqrt(max(0.0, 2.0 * q / (1.0 + q))) * math.cos(inc / 3.0)))
+        v_inf_dep = u_t * v_earth
+        v_tr_arr = v_earth * math.sqrt(max(0.0, 2.0 / q - 1.0 / a_t))
+        v_ast_arr = v_earth * math.sqrt(max(0.0, 2.0 / q - 1.0 / a_au))
+        dv_arr = math.sqrt(
+            max(0.0, v_tr_arr**2 + v_ast_arr**2 - 2.0 * v_tr_arr * v_ast_arr * math.cos(2.0 * inc / 3.0))
+        )
+
+    dv_dep = dv_from_leo(v_inf_dep)
+    return round(dv_dep + dv_arr, 3)
+
+
 def compute_lambert_windows(
     a_au: float,
     e: float,

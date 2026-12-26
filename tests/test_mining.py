@@ -12,12 +12,17 @@ from fastapi.testclient import TestClient
 from asteroid_hunter.config import Settings
 from asteroid_hunter.dashboard.mining_report import generate_mining_report
 from asteroid_hunter.dashboard.server import create_app
-from asteroid_hunter.mining.composition import ResourceTier, assess_composition
+from asteroid_hunter.mining.composition import (
+    ResourceTier,
+    assess_composition,
+    compute_radar_albedo,
+)
 from asteroid_hunter.mining.windows import (
     AU_KM,
     MU_SUN,
     compute_lambert_windows,
     dv_from_leo,
+    shoemaker_helin_dv,
     solve_lambert_universal,
     synodic_period_years,
 )
@@ -41,12 +46,36 @@ def test_x_complex_albedo_and_radar_disambiguation() -> None:
     m_cand = assess_composition(tax_class="Xk", albedo_pv=0.16, diameter_m=500.0)
     assert m_cand.resource_tier == ResourceTier.METALS_PGM
     assert "M-candidate" in m_cand.tax_class
+    assert not m_cand.radar_metal_confirmed
+    assert m_cand.pgm_ppm_nom >= 8.0
     assert any("radar" in c.lower() for c in m_cand.caveats)
 
-    # Radar-confirmed X-type -> high-confidence M-metallic
-    m_radar = assess_composition(tax_class="X", radar_albedo=0.55, diameter_m=2000.0)
+    # Radar-confirmed metallic core (1986 DA benchmark: OC=2.4e6 m^2, D=2300m -> sigma_hat_OC=0.578, CPR=0.09)
+    alb_1986da = compute_radar_albedo(2_400_000.0, 2300.0)
+    assert alb_1986da is not None and 0.55 <= alb_1986da <= 0.60
+    m_radar = assess_composition(
+        tax_class="M", radar_albedo=alb_1986da, radar_cpr=0.09, diameter_m=2300.0
+    )
     assert m_radar.resource_tier == ResourceTier.METALS_PGM
-    assert m_radar.composition_confidence > m_cand.composition_confidence - 10.0
+    assert m_radar.radar_metal_confirmed is True
+    assert m_radar.pgm_ppm_nom >= 15.0
+    assert m_radar.est_pgm_tonnes is not None and m_radar.est_pgm_tonnes > 0
+    assert m_radar.est_cobalt_tonnes is not None and m_radar.est_cobalt_tonnes > 0
+
+    # High-CPR E-type enstatite sanity check (3103 Eger benchmark: sigma_hat_OC=0.351, CPR=0.80 -> NOT metal!)
+    e_radar = assess_composition(
+        tax_class="Xe", albedo_pv=0.64, radar_albedo=0.351, radar_cpr=0.80, diameter_m=1500.0
+    )
+    assert e_radar.resource_tier == ResourceTier.SILICATE_ISRU
+    assert e_radar.radar_metal_confirmed is False
+    assert "E-enstatite" in e_radar.tax_class
+
+    # Elongated S-type with broadside radar echo (2003 SD220 benchmark) must remain SILICATE_ISRU
+    s_broadside = assess_composition(
+        tax_class="S", albedo_pv=0.34, radar_albedo=0.43, radar_cpr=0.20, diameter_m=790.0
+    )
+    assert s_broadside.resource_tier == ResourceTier.SILICATE_ISRU
+    assert s_broadside.radar_metal_confirmed is False
 
     # Bright X-type -> E-enstatite (silicate ISRU)
     e_bright = assess_composition(tax_class="Xe", albedo_pv=0.46, diameter_m=200.0)
@@ -88,6 +117,12 @@ def test_hydrated_carbonaceous_and_spin_barrier() -> None:
 
 
 def test_lambert_earth_to_mars_and_bennu_windows() -> None:
+    # Shoemaker-Helin fast pre-screener sanity check (Bennu low dv vs 1986 DA high dv)
+    sh_bennu = shoemaker_helin_dv(1.126, 0.204, 6.03)
+    sh_1986da = shoemaker_helin_dv(2.813, 0.585, 4.29)
+    assert sh_bennu is not None and 4.5 <= sh_bennu <= 7.5
+    assert sh_1986da is not None and sh_1986da > sh_bennu + 1.0
+
     # Near-Hohmann transfer from 1.0 AU to 1.524 AU (172 deg transfer angle, 255 days)
     r1 = np.array([1.0 * AU_KM, 0.0, 0.0])
     ang = math.radians(172.0)

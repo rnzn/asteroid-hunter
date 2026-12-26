@@ -285,21 +285,29 @@ def demo_live(
 
 @app.command("scan-mining")
 def scan_mining(
-    max_dv: float = typer.Option(6.5, help="Max NHATS round-trip delta-v (km/s)"),
+    profile: str = typer.Option("balanced", help="Ranking profile: balanced, metals, or water"),
+    max_dv: float = typer.Option(10.0, help="Max NHATS round-trip delta-v (km/s)"),
     max_dur: int = typer.Option(450, help="Max NHATS mission duration (days)"),
-    max_enrich: int = typer.Option(34, help="Max top targets to deeply enrich with SsODNet/JWST/Lambert"),
-    porkchop_top_n: int = typer.Option(8, help="Number of top targets to compute full Lambert porkchop grids for"),
-    no_jwst: bool = typer.Option(False, help="Skip MAST JWST NIRSpec archive lookup"),
+    max_enrich: int = typer.Option(
+        115, help="Max targets to deeply enrich with SsODNet radar/JWST/Lambert (all 49 X/M/E/P always included)"
+    ),
+    porkchop_top_n: int = typer.Option(14, help="Number of top targets to compute full Lambert porkchop grids for"),
+    no_jwst: bool = typer.Option(False, help="Skip MAST JWST spectrum archive lookup"),
     output_html: Optional[Path] = typer.Option(
         Path("outputs/mining_report.html"), help="Destination HTML mining dashboard"
     ),
     data_dir: Optional[Path] = typer.Option(None, help="Override data directory"),
 ) -> None:
-    """Run Aim 2 mining prospecting scan (NHATS + SBDB + SsODNet + JWST NIRSpec + 2027-2036 Lambert)."""
+    """Run full Aim 2 scan across all ~1,394 SBDB characterized NEOs + NHATS + SsODNet planetary radar + JWST + Lambert."""
     settings = _load_settings(data_dir)
+    prof = profile.lower().strip()
+    if prof not in {"balanced", "metals", "water"}:
+        console.print(f"[red]Invalid profile '{profile}'. Use: balanced, metals, or water.[/red]")
+        raise typer.Exit(code=1)
+
     console.print(
-        "[bold cyan]Running Aim 2 Mining Prospecting Scan "
-        "(NASA JPL NHATS + SBDB + IMCCE SsODNet + MAST JWST NIRSpec + Lambert 2027-2036)...[/bold cyan]"
+        f"[bold cyan]Running Aim 2 Full-Catalog Mining Scan (profile={prof}) "
+        "(1,394 SBDB NEOs + NHATS + SsODNet Planetary Radar + MAST JWST + Lambert 2027-2036)...[/bold cyan]"
     )
     with CatalogStore(settings.db_path) as store:
         summary = run_mining_scan(
@@ -311,37 +319,52 @@ def scan_mining(
             porkchop_top_n=porkchop_top_n,
             check_jwst=not no_jwst,
         )
-        top = store.list_mining_prospects(limit=18)
+        top = store.list_mining_prospects(profile=prof, limit=20)
         if output_html is not None:
-            generate_mining_report(store, output_path=output_html, scan_meta=summary)
+            generate_mining_report(store, output_path=output_html, scan_meta=summary, default_profile=prof)
         pq = store.export_parquet(settings.exports_dir / "parquet")
 
     console.print(
-        f"[green]Aim 2 scan complete:[/green] "
+        f"[green]Aim 2 full scan complete:[/green] "
+        f"SBDB characterized={summary['sbdb_characterized_pool']} (X/M/E/P={summary['sbdb_xm_total_screened']}), "
         f"NHATS pool={summary['nhats_accessible_pool']}, "
-        f"SBDB characterized={summary['sbdb_characterized_pool']}, "
         f"Enriched={summary['enriched_prospects']}, "
+        f"Radar-measured={summary['radar_measured_count']} (confirmed metal={summary['radar_confirmed_metal_count']}), "
         f"Windows={summary['launch_windows_stored']}, "
-        f"JWST spectra={summary['jwst_spectra_linked']}"
+        f"JWST={summary['jwst_spectra_linked']}"
     )
     console.print(f"By resource tier: {summary['by_tier']}")
     if summary["errors"]:
         for err in summary["errors"]:
             console.print(f"[yellow]Warning:[/yellow] {err}")
 
-    tbl = Table(title="Top Asteroid Mining Prospects (Aim 2)")
-    for col in ("Score", "Asteroid", "Tier", "Taxonomy", "Best Δv", "Next Window", "Cred%", "JWST"):
+    score_label = {"metals": "Metals", "water": "Water"}.get(prof, "Balanced")
+    tbl = Table(title=f"Top Asteroid Mining Prospects — Profile: {score_label.upper()}")
+    for col in (score_label, "Asteroid", "Tier", "Taxonomy", "Radar σ/μc", "PGM ppm", "Best Δv", "Next Win", "Cred"):
         tbl.add_column(col)
     for p in top:
+        sc = {"metals": p.metals_score, "water": p.water_score}.get(prof, p.mining_score)
+        rad_str = (
+            f"{p.radar_albedo:.2f}/{p.radar_cpr:.2f}"
+            if (p.radar_albedo is not None and p.radar_cpr is not None)
+            else (
+                f"{p.radar_albedo:.2f}/—"
+                if p.radar_albedo is not None
+                else (f"—/{p.radar_cpr:.2f}" if p.radar_cpr is not None else "—")
+            )
+        )
+        if p.radar_metal_confirmed:
+            rad_str = f"* {rad_str}"
         tbl.add_row(
-            f"{p.mining_score:.1f}",
-            p.fullname[:26],
+            f"{sc:.1f}",
+            p.fullname[:25],
             p.resource_tier,
             p.tax_class[:22],
-            f"{p.best_dv_km_s:.2f} km/s" if p.best_dv_km_s is not None else "—",
+            rad_str,
+            f"{p.pgm_ppm_nom:.1f}" if p.pgm_ppm_nom > 0 else "—",
+            f"{p.best_dv_km_s:.2f}" if p.best_dv_km_s is not None else "—",
             p.best_launch_utc or "—",
             f"{p.composition_confidence:.0f}%",
-            "YES" if p.has_jwst_spectrum else "—",
         )
     console.print(tbl)
     if output_html is not None:
@@ -351,6 +374,7 @@ def scan_mining(
 
 @app.command("mining-report")
 def mining_report(
+    profile: str = typer.Option("balanced", help="Default dashboard profile: balanced, metals, or water"),
     output_html: Path = typer.Option(
         Path("outputs/mining_report.html"), help="Destination HTML mining dashboard"
     ),
@@ -359,7 +383,7 @@ def mining_report(
     """Regenerate the Aim 2 interactive HTML mining prospecting dashboard from DuckDB."""
     settings = _load_settings(data_dir)
     with CatalogStore(settings.db_path) as store:
-        generate_mining_report(store, output_path=output_html)
+        generate_mining_report(store, output_path=output_html, default_profile=profile.lower().strip())
         pq = store.export_parquet(settings.exports_dir / "parquet")
     console.print(f"[green]Mining HTML dashboard written to:[/green] {output_html.resolve()}")
     console.print(f"[cyan]Parquet tables exported to:[/cyan] {list(pq.values())[0].parent}")

@@ -81,7 +81,10 @@ class SsODNetEnrichment:
     densities_kg_m3: list[float] = field(default_factory=list)
     rot_periods_hr: list[float] = field(default_factory=list)
     thermal_inertias: list[float] = field(default_factory=list)
-    radar_albedos: list[float] = field(default_factory=list)
+    radar_oc_m2: list[float] = field(default_factory=list)  # Opposite-circular radar cross-section (m^2)
+    radar_cprs: list[float] = field(default_factory=list)  # Circular polarization ratio mu_c = SC/OC
+    radar_references: list[str] = field(default_factory=list)
+    ssodnet_dv_km_s: float | None = None
     references: list[str] = field(default_factory=list)
 
 
@@ -295,7 +298,27 @@ class SsODNetClient:
             if ti is not None and ti >= 0:
                 enr.thermal_inertias.append(ti)
 
-        enr.references = sorted(refs)[:8]
+        radar_refs: set[str] = set()
+        for row in dc.get("polarimetric_cpr") or []:
+            oc = _f(row.get("OC"))
+            if oc is not None and oc > 0:
+                enr.radar_oc_m2.append(oc)
+            cpr = _f(row.get("cpr"))
+            if cpr is not None and 0.0 < cpr < 3.0:
+                enr.radar_cprs.append(cpr)
+            if row.get("shortbib"):
+                sb = str(row["shortbib"])
+                radar_refs.add(sb)
+                refs.add(sb)
+
+        dv_rows = dc.get("delta_v") or []
+        dvs = [_f(r.get("best_delta_v")) for r in dv_rows]
+        valid_dvs = [d for d in dvs if d is not None and 0.5 <= d <= 30.0]
+        if valid_dvs:
+            enr.ssodnet_dv_km_s = round(min(valid_dvs), 3)
+
+        enr.radar_references = sorted(radar_refs)[:6]
+        enr.references = sorted(refs)[:10]
         return enr
 
 
@@ -322,37 +345,36 @@ def fetch_jwst_spectra_batch(
     if not all_values:
         return {}
 
-    req = {
-        "service": "Mast.Caom.Filtered",
-        "format": "json",
-        "params": {
-            "columns": "obs_id,obs_collection,instrument_name,filters,target_name,proposal_id,dataproduct_type",
-            "filters": [
-                {"paramName": "obs_collection", "values": ["JWST"]},
-                {"paramName": "dataproduct_type", "values": ["spectrum"]},
-                {"paramName": "target_name", "values": all_values},
-            ],
-        },
-        "pagesize": 100,
-        "page": 1,
-    }
     out: dict[str, list[dict[str, Any]]] = {}
-    rows: list[dict[str, Any]] = []
-    for _attempt in range(2):
-        try:
-            with httpx.Client(timeout=max(timeout_s, 25.0)) as client:
+    with httpx.Client(timeout=min(timeout_s, 15.0)) as client:
+        for idx in range(0, len(all_values), 40):
+            chunk = all_values[idx : idx + 40]
+            req = {
+                "service": "Mast.Caom.Filtered",
+                "format": "json",
+                "params": {
+                    "columns": "obs_id,obs_collection,instrument_name,filters,target_name,proposal_id,dataproduct_type",
+                    "filters": [
+                        {"paramName": "obs_collection", "values": ["JWST"]},
+                        {"paramName": "dataproduct_type", "values": ["spectrum"]},
+                        {"paramName": "target_name", "values": chunk},
+                    ],
+                },
+                "pagesize": 100,
+                "page": 1,
+            }
+            try:
                 resp = client.post(MAST_INVOKE_URL, data={"request": json.dumps(req)})
-                if resp.status_code == 200:
-                    rows = resp.json().get("data") or []
-                    break
-        except Exception:
-            continue
-
-    for row in rows:
-        tname = str(row.get("target_name") or "").strip().upper()
-        des = token_to_des.get(tname)
-        if des:
-            out.setdefault(des, []).append(row)
+                if resp.status_code != 200:
+                    continue
+                rows = resp.json().get("data") or []
+            except Exception:
+                continue
+            for row in rows:
+                tname = str(row.get("target_name") or "").strip().upper()
+                des = token_to_des.get(tname)
+                if des:
+                    out.setdefault(des, []).append(row)
     return out
 
 

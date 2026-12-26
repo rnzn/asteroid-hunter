@@ -41,16 +41,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/mining/prospects")
     def list_mining_prospects(
+        profile: str = Query("balanced", pattern="^(balanced|metals|water)$"),
         resource_tier: str | None = None,
         max_dv_km_s: float | None = None,
         min_confidence: float = Query(0.0, ge=0.0, le=100.0),
-        limit: int = Query(100, ge=1, le=500),
+        limit: int = Query(150, ge=1, le=500),
     ) -> list[dict]:
         with CatalogStore(cfg.db_path) as store:
             rows = store.list_mining_prospects(
                 resource_tier=resource_tier,
                 max_dv_km_s=max_dv_km_s,
                 min_confidence=min_confidence,
+                profile=profile,
                 limit=limit,
             )
             return [r.model_dump() for r in rows]
