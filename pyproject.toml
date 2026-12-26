@@ -1,0 +1,60 @@
+[build-system]
+requires = ["hatchling>=1.24.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "asteroid-hunter"
+version = "0.1.0"
+description = "Multi-telescope planetary defense (city-killer NEO) and asteroid prospecting platform across Rubin, JWST, Roman, MPC, and JPL archives."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.12",
+    "astropy>=6.1",
+    "photutils>=1.12",
+    "astroquery>=0.4.7",
+    "asdf>=3.2",
+    "asdf-astropy>=0.6",
+    "gwcs>=0.21",
+    "duckdb>=1.1",
+    "pyarrow>=16.0",
+    "pydantic>=2.7",
+    "pydantic-settings>=2.3",
+    "httpx>=0.27",
+    "typer>=0.12",
+    "rich>=13.7",
+    "fastapi>=0.111",
+    "uvicorn>=0.30",
+    "jinja2>=3.1",
+    "pillow>=10.3",
+    "matplotlib>=3.9",
+]
+
+[project.optional-dependencies]
+gpu = [
+    "torch>=2.3",
+]
+roman = [
+    "roman_datamodels>=0.21",
+    "s3fs>=2024.3",
+]
+dev = [
+    "pytest>=8.2",
+    "pytest-asyncio>=0.23",
+    "ruff>=0.5",
+]
+
+[project.scripts]
+asteroid-hunter = "asteroid_hunter.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/asteroid_hunter"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"

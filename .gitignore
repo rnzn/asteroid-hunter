@@ -1,0 +1,21 @@
+# Python environments & caches
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+
+# Local data, telescope archives, databases, and secrets
+data/
+outputs/
+*.fits
+*.fits.gz
+*.asdf
+*.duckdb
+*.duckdb.wal
+*.parquet
+.env
+.env.*

@@ -1,0 +1,307 @@
+"""DuckDB-backed persistent catalog with Parquet export and triage audit logging."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import duckdb
+
+from asteroid_hunter.storage.schema import (
+    SCHEMA_SQL,
+    CandidateRecord,
+    ObservationRecord,
+    TrackletRecord,
+    TriageStatus,
+)
+
+
+class CatalogStore:
+    """Thread-safe convenience wrapper around the unified Asteroid Hunter DuckDB catalog."""
+
+    def __init__(self, db_path: Path | str) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.conn = duckdb.connect(str(self.db_path))
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        self.conn.execute(SCHEMA_SQL)
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def __enter__(self) -> "CatalogStore":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+    def upsert_observations(self, observations: list[ObservationRecord]) -> int:
+        if not observations:
+            return 0
+        sql = """
+        INSERT OR REPLACE INTO observations (
+            obs_id, tracklet_id, source_system, obs_utc, ra_deg, dec_deg,
+            ra_err_arcsec, dec_err_arcsec, mag, mag_err, band, flux_jy,
+            observatory_code, frame_ref, cutout_path, raw_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        rows = [
+            (
+                o.obs_id,
+                o.tracklet_id,
+                o.source_system,
+                o.obs_utc,
+                o.ra_deg,
+                o.dec_deg,
+                o.ra_err_arcsec,
+                o.dec_err_arcsec,
+                o.mag,
+                o.mag_err,
+                o.band,
+                o.flux_jy,
+                o.observatory_code,
+                o.frame_ref,
+                o.cutout_path,
+                o.raw_json,
+            )
+            for o in observations
+        ]
+        self.conn.executemany(sql, rows)
+        return len(rows)
+
+    def upsert_tracklets(self, tracklets: list[TrackletRecord]) -> int:
+        if not tracklets:
+            return 0
+        sql = """
+        INSERT OR REPLACE INTO tracklets (
+            tracklet_id, source_system, n_obs, arc_hours, ra_deg, dec_deg,
+            ra_rate_arcsec_hr, dec_rate_arcsec_hr, total_rate_arcsec_hr,
+            snr_stacked, half_stack_consistent, detection_method,
+            known_designation, known_sep_arcsec, cutout_paths_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        rows = [
+            (
+                t.tracklet_id,
+                t.source_system,
+                t.n_obs,
+                t.arc_hours,
+                t.ra_deg,
+                t.dec_deg,
+                t.ra_rate_arcsec_hr,
+                t.dec_rate_arcsec_hr,
+                t.total_rate_arcsec_hr,
+                t.snr_stacked,
+                t.half_stack_consistent,
+                t.detection_method,
+                t.known_designation,
+                t.known_sep_arcsec,
+                t.cutout_paths_json,
+            )
+            for t in tracklets
+        ]
+        self.conn.executemany(sql, rows)
+        return len(rows)
+
+    def upsert_candidates(self, candidates: list[CandidateRecord]) -> int:
+        """Insert or update candidates while preserving human triage verdicts if already set."""
+        if not candidates:
+            return 0
+        existing_triage = dict(
+            self.conn.execute(
+                "SELECT candidate_id, triage_status FROM candidates"
+            ).fetchall()
+        )
+        existing_notes = dict(
+            self.conn.execute(
+                "SELECT candidate_id, triage_notes FROM candidates"
+            ).fetchall()
+        )
+
+        sql = """
+        INSERT OR REPLACE INTO candidates (
+            candidate_id, designation, tracklet_id, is_known, source_system,
+            orbit_class_est, h_mag, diam_min_m, diam_nom_m, diam_max_m,
+            size_method, earth_moid_au, q_au, e, inc_deg, v_inf_km_s,
+            impact_energy_mt, neo_score, pha_score, city_killer_score,
+            ra_deg, dec_deg, obs_utc, n_obs, arc_hours,
+            triage_status, triage_notes, metadata_json, updated_utc
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        rows = []
+        for c in candidates:
+            prev_status = existing_triage.get(c.candidate_id)
+            triage_status = (
+                prev_status
+                if prev_status and prev_status != TriageStatus.NEW.value
+                else c.triage_status
+            )
+            triage_notes = existing_notes.get(c.candidate_id) or c.triage_notes
+            rows.append(
+                (
+                    c.candidate_id,
+                    c.designation,
+                    c.tracklet_id,
+                    c.is_known,
+                    c.source_system,
+                    c.orbit_class_est,
+                    c.h_mag,
+                    c.diam_min_m,
+                    c.diam_nom_m,
+                    c.diam_max_m,
+                    c.size_method,
+                    c.earth_moid_au,
+                    c.q_au,
+                    c.e,
+                    c.inc_deg,
+                    c.v_inf_km_s,
+                    c.impact_energy_mt,
+                    c.neo_score,
+                    c.pha_score,
+                    c.city_killer_score,
+                    c.ra_deg,
+                    c.dec_deg,
+                    c.obs_utc,
+                    c.n_obs,
+                    c.arc_hours,
+                    triage_status,
+                    triage_notes,
+                    c.metadata_json,
+                    c.updated_utc,
+                )
+            )
+        self.conn.executemany(sql, rows)
+        return len(rows)
+
+    def list_candidates(
+        self,
+        *,
+        min_score: float = 0.0,
+        source_system: str | None = None,
+        triage_status: str | None = None,
+        limit: int = 200,
+    ) -> list[CandidateRecord]:
+        clauses = ["city_killer_score >= ?"]
+        params: list[Any] = [min_score]
+        if source_system:
+            clauses.append("source_system = ?")
+            params.append(source_system)
+        if triage_status:
+            clauses.append("triage_status = ?")
+            params.append(triage_status)
+        where = " AND ".join(clauses)
+        query = f"""
+            SELECT * FROM candidates
+            WHERE {where}
+            ORDER BY city_killer_score DESC, updated_utc DESC
+            LIMIT ?
+        """
+        params.append(limit)
+        cur = self.conn.execute(query, params)
+        cols = [d[0] for d in cur.description]
+        return [CandidateRecord(**dict(zip(cols, row))) for row in cur.fetchall()]
+
+    def get_candidate(self, candidate_id: str) -> CandidateRecord | None:
+        cur = self.conn.execute(
+            "SELECT * FROM candidates WHERE candidate_id = ?", [candidate_id]
+        )
+        row = cur.fetchone()
+        if not row:
+            return None
+        cols = [d[0] for d in cur.description]
+        return CandidateRecord(**dict(zip(cols, row)))
+
+    def get_observations_for_tracklet(self, tracklet_id: str) -> list[ObservationRecord]:
+        cur = self.conn.execute(
+            "SELECT * FROM observations WHERE tracklet_id = ? ORDER BY obs_utc ASC",
+            [tracklet_id],
+        )
+        cols = [d[0] for d in cur.description]
+        return [ObservationRecord(**dict(zip(cols, row))) for row in cur.fetchall()]
+
+    def get_tracklet(self, tracklet_id: str) -> TrackletRecord | None:
+        cur = self.conn.execute(
+            "SELECT * FROM tracklets WHERE tracklet_id = ?", [tracklet_id]
+        )
+        row = cur.fetchone()
+        if not row:
+            return None
+        cols = [d[0] for d in cur.description]
+        return TrackletRecord(**dict(zip(cols, row)))
+
+    def update_triage(
+        self, candidate_id: str, new_status: TriageStatus | str, notes: str = ""
+    ) -> CandidateRecord:
+        existing = self.get_candidate(candidate_id)
+        if existing is None:
+            raise KeyError(f"Candidate not found: {candidate_id}")
+        status_val = (
+            new_status.value if isinstance(new_status, TriageStatus) else TriageStatus(new_status).value
+        )
+        now = datetime.now(timezone.utc).isoformat()
+        self.conn.execute(
+            """
+            UPDATE candidates
+            SET triage_status = ?, triage_notes = ?, updated_utc = ?
+            WHERE candidate_id = ?
+            """,
+            [status_val, notes, now, candidate_id],
+        )
+        self.conn.execute(
+            """
+            INSERT INTO triage_events (event_id, candidate_id, old_status, new_status, notes, created_utc)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            [str(uuid.uuid4()), candidate_id, existing.triage_status, status_val, notes, now],
+        )
+        updated = self.get_candidate(candidate_id)
+        assert updated is not None
+        return updated
+
+    def list_triage_events(self, candidate_id: str | None = None) -> list[dict[str, Any]]:
+        if candidate_id:
+            cur = self.conn.execute(
+                "SELECT * FROM triage_events WHERE candidate_id = ? ORDER BY created_utc DESC",
+                [candidate_id],
+            )
+        else:
+            cur = self.conn.execute(
+                "SELECT * FROM triage_events ORDER BY created_utc DESC LIMIT 100"
+            )
+        cols = [d[0] for d in cur.description]
+        return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+    def export_parquet(self, out_dir: Path | str) -> dict[str, Path]:
+        """Export core tables to Parquet files for downstream notebooks & Aim 2 pipelines."""
+        out = Path(out_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        exported: dict[str, Path] = {}
+        for table in ("observations", "tracklets", "candidates", "triage_events"):
+            dest = out / f"{table}.parquet"
+            self.conn.execute(f"COPY {table} TO '{dest}' (FORMAT PARQUET)")
+            exported[table] = dest
+        return exported
+
+    def summary_stats(self) -> dict[str, Any]:
+        counts = {}
+        for table in ("observations", "tracklets", "candidates", "triage_events"):
+            counts[table] = self.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+        by_source = dict(
+            self.conn.execute(
+                "SELECT source_system, COUNT(*) FROM candidates GROUP BY source_system"
+            ).fetchall()
+        )
+        by_status = dict(
+            self.conn.execute(
+                "SELECT triage_status, COUNT(*) FROM candidates GROUP BY triage_status"
+            ).fetchall()
+        )
+        return {
+            "counts": counts,
+            "by_source": by_source,
+            "by_status": by_status,
+        }

@@ -1,0 +1,281 @@
+"""Typer + Rich command-line interface for Asteroid Hunter."""
+
+from __future__ import annotations
+
+from dataclasses import asdict
+from pathlib import Path
+from typing import Optional
+
+import typer
+from rich.console import Console
+from rich.table import Table
+
+from asteroid_hunter.config import Settings, detect_compute_capabilities
+from asteroid_hunter.dashboard.report import generate_vetting_report
+from asteroid_hunter.export.ades import export_ades_psv, export_ades_xml
+from asteroid_hunter.imaging.synthetic import (
+    generate_synthetic_jwst_miri_sequence,
+    generate_synthetic_roman_wfi_sequence,
+)
+from asteroid_hunter.ingest.mast import MASTClient
+from asteroid_hunter.pipeline import run_image_detection, run_survey_scan
+from asteroid_hunter.storage.catalog import CatalogStore
+
+app = typer.Typer(
+    name="asteroid-hunter",
+    help="Multi-telescope city-killer asteroid detector across Rubin, JWST, Roman, MPC, and JPL.",
+    no_args_is_help=True,
+)
+console = Console()
+
+
+def _load_settings(data_dir: Optional[Path] = None) -> Settings:
+    settings = Settings(data_dir=data_dir) if data_dir else Settings()
+    settings.ensure_dirs()
+    return settings
+
+
+@app.command()
+def info(data_dir: Optional[Path] = typer.Option(None, help="Override data directory")) -> None:
+    """Show compute hardware capabilities, cache budget, and DuckDB catalog summary."""
+    settings = _load_settings(data_dir)
+    hw = detect_compute_capabilities()
+    console.print("[bold cyan]Asteroid Hunter — Environment & Catalog Status[/bold cyan]")
+    console.print(f"Data dir:        {settings.data_dir}")
+    console.print(f"Compute backend: {hw['device_name']} ({hw['cpu_count']} CPUs)")
+    console.print(f"Cache cap:       {settings.cache_max_bytes / (1024**3):.2f} GB")
+    with CatalogStore(settings.db_path) as store:
+        stats = store.summary_stats()
+    console.print(f"Catalog counts:  {stats['counts']}")
+    if stats["by_source"]:
+        console.print(f"By source:       {stats['by_source']}")
+
+
+@app.command("scan-surveys")
+def scan_surveys(
+    data_dir: Optional[Path] = typer.Option(None, help="Override data directory"),
+    limit: int = typer.Option(30, help="Max objects per survey source"),
+    no_fink: bool = typer.Option(False, help="Skip Fink LSST/ZTF broker"),
+) -> None:
+    """Run Track 1 scan across JPL Scout, MPC NEOCP, JPL Sentry/SBDB, and Fink Rubin/ZTF."""
+    settings = _load_settings(data_dir)
+    with CatalogStore(settings.db_path) as store:
+        summary = run_survey_scan(settings, store, include_fink=not no_fink, limit=limit)
+        top = store.list_candidates(limit=15)
+
+    console.print(f"[green]Survey scan complete:[/green] {summary['sources']}")
+    if summary["errors"]:
+        for err in summary["errors"]:
+            console.print(f"[yellow]Warning:[/yellow] {err}")
+
+    tbl = Table(title="Top City-Killer Candidates (Track 1)")
+    for col in ("Score", "Designation", "Source", "Class", "Diam (m)", "Energy (Mt)", "Status"):
+        tbl.add_column(col)
+    for c in top:
+        tbl.add_row(
+            f"{c.city_killer_score:.1f}",
+            c.designation,
+            c.source_system,
+            c.orbit_class_est,
+            f"{c.diam_nom_m:.0f}" if c.diam_nom_m else "—",
+            f"{c.impact_energy_mt:.1f}" if c.impact_energy_mt else "—",
+            c.triage_status,
+        )
+    console.print(tbl)
+
+
+@app.command("search-mast")
+def search_mast(
+    mission: str = typer.Option("JWST", help="Mission: JWST or ROMAN"),
+    max_ecliptic_lat: float = typer.Option(15.0, help="Max |ecliptic latitude| in degrees"),
+    limit: int = typer.Option(15, help="Max results to return"),
+    download: bool = typer.Option(False, help="Download targeted L2 frames into LRU cache"),
+    max_files: int = typer.Option(2, help="Max frames to download if --download is set"),
+    data_dir: Optional[Path] = typer.Option(None, help="Override data directory"),
+) -> None:
+    """Query STScI MAST for public ecliptic JWST (MIRI/NIRCam) or Roman WFI observations."""
+    settings = _load_settings(data_dir)
+    mast = MASTClient(settings)
+    rows = mast.search_ecliptic_observations(
+        mission=mission, max_ecliptic_lat_deg=max_ecliptic_lat, limit=limit
+    )
+
+    tbl = Table(title=f"MAST Public Ecliptic Observations ({mission.upper()})")
+    for col in ("Obs ID", "Instrument", "Filter", "Target", "RA", "Dec", "Ecl. Lat"):
+        tbl.add_column(col)
+    for r in rows:
+        tbl.add_row(
+            r.obs_id[:28],
+            r.instrument,
+            r.filters,
+            r.target_name[:22],
+            f"{r.ra_deg:.3f}",
+            f"{r.dec_deg:+.3f}",
+            f"{r.ecliptic_lat_deg:+.2f}°",
+        )
+    console.print(tbl)
+
+    if download and rows:
+        obs_ids = [r.obs_id for r in rows[:3]]
+        files = mast.download_targeted_products(obs_ids, mission=mission, max_files=max_files)
+        console.print(f"[green]Cached {len(files)} file(s):[/green] {[str(f) for f in files]}")
+        console.print(f"Cache stats: {mast.cache.stats()}")
+
+
+@app.command("detect-images")
+def detect_images(
+    image_dir: Path = typer.Argument(..., help="Directory containing JWST .fits or Roman .asdf frames"),
+    method: str = typer.Option("both", help="Detector: diff, shift_stack, or both"),
+    no_xmatch: bool = typer.Option(False, help="Disable online SkyBoT/Horizons cross-match"),
+    data_dir: Optional[Path] = typer.Option(None, help="Override data directory"),
+) -> None:
+    """Run Track 2 moving-object detection on a directory of calibrated FITS/ASDF exposures."""
+    settings = _load_settings(data_dir)
+    paths = sorted(
+        [
+            p
+            for p in image_dir.iterdir()
+            if p.is_file() and p.name.lower().endswith((".fits", ".fit", ".fits.gz", ".asdf"))
+        ]
+    )
+    if len(paths) < 2:
+        console.print(f"[red]Need at least 2 FITS/ASDF frames in {image_dir}[/red]")
+        raise typer.Exit(code=1)
+
+    with CatalogStore(settings.db_path) as store:
+        cands = run_image_detection(
+            paths, settings, store, method=method, xmatch=not no_xmatch, id_prefix=image_dir.name
+        )
+    console.print(f"[green]Recovered {len(cands)} moving-object candidate(s) from {len(paths)} frames.[/green]")
+    for c in cands:
+        console.print(
+            f"  • {c.designation} | Score {c.city_killer_score:.1f} | "
+            f"Diam ~{c.diam_nom_m or 0:.0f} m ({c.size_method}) | Class {c.orbit_class_est}"
+        )
+
+
+@app.command()
+def report(
+    output_html: Path = typer.Option(Path("outputs/vetting_report.html"), help="Destination HTML file"),
+    data_dir: Optional[Path] = typer.Option(None, help="Override data directory"),
+) -> None:
+    """Generate a self-contained interactive HTML vetting dashboard from DuckDB."""
+    settings = _load_settings(data_dir)
+    with CatalogStore(settings.db_path) as store:
+        generate_vetting_report(store, output_path=output_html, live_server_mode=False)
+        pq = store.export_parquet(settings.exports_dir / "parquet")
+    console.print(f"[green]HTML vetting report written to:[/green] {output_html.resolve()}")
+    console.print(f"[cyan]Parquet tables exported to:[/cyan] {list(pq.values())[0].parent}")
+
+
+@app.command("export-ades")
+def export_ades_cmd(
+    candidate_id: str = typer.Argument(..., help="Candidate ID in DuckDB catalog"),
+    fmt: str = typer.Option("psv", help="ADES format: psv or xml"),
+    output: Optional[Path] = typer.Option(None, help="Optional output file path"),
+    data_dir: Optional[Path] = typer.Option(None, help="Override data directory"),
+) -> None:
+    """Export candidate astrometry in IAU Minor Planet Center ADES (PSV/XML) format."""
+    settings = _load_settings(data_dir)
+    with CatalogStore(settings.db_path) as store:
+        cand = store.get_candidate(candidate_id)
+        if cand is None:
+            console.print(f"[red]Candidate not found:[/red] {candidate_id}")
+            raise typer.Exit(code=1)
+        obs = store.get_observations_for_tracklet(cand.tracklet_id) if cand.tracklet_id else []
+
+    text = export_ades_xml(cand, obs) if fmt.lower() == "xml" else export_ades_psv(cand, obs)
+    if output:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(text, encoding="utf-8")
+        console.print(f"[green]Exported ADES ({fmt.upper()}) to {output}[/green]")
+    else:
+        console.print(text)
+
+
+@app.command()
+def serve(
+    host: str = typer.Option("127.0.0.1", help="Bind host"),
+    port: int = typer.Option(8080, help="Bind port"),
+    data_dir: Optional[Path] = typer.Option(None, help="Override data directory"),
+) -> None:
+    """Launch the local FastAPI interactive vetting & triage dashboard."""
+    import uvicorn
+    from asteroid_hunter.dashboard.server import create_app
+
+    settings = _load_settings(data_dir)
+    web_app = create_app(settings)
+    console.print(f"[bold green]Serving Asteroid Hunter triage UI at http://{host}:{port}[/bold green]")
+    uvicorn.run(web_app, host=host, port=port)
+
+
+@app.command("demo-live")
+def demo_live(
+    output_html: Path = typer.Option(
+        Path("outputs/vetting_report.html"), help="Destination HTML vetting report"
+    ),
+    data_dir: Optional[Path] = typer.Option(None, help="Override data directory"),
+) -> None:
+    """Run an end-to-end live demonstration combining Track 1 (Rubin/JPL/MPC) + Track 2 (JWST/Roman)."""
+    settings = _load_settings(data_dir)
+    console.print("[bold cyan]1/4 Running Track 1 live survey scan (JPL Scout, MPC NEOCP, SBDB, Sentry, Fink)...[/bold cyan]")
+    with CatalogStore(settings.db_path) as store:
+        t1 = run_survey_scan(settings, store, limit=25)
+        console.print(f"  Track 1 ingested: {t1['sources']}")
+        if t1["errors"]:
+            console.print(f"  [yellow]Warnings:[/yellow] {t1['errors']}")
+
+        console.print("[bold cyan]2/4 Running Track 2 injection-recovery (JWST MIRI FITS + Roman WFI ASDF)...[/bold cyan]")
+        synth_jwst_dir = settings.data_dir / "synthetic_jwst_miri"
+        jwst_paths, jwst_truth = generate_synthetic_jwst_miri_sequence(synth_jwst_dir)
+        jwst_cands = run_image_detection(
+            jwst_paths,
+            settings,
+            store,
+            method="shift_stack",
+            xmatch=False,
+            vx_range_px_hr=(0.0, 24.0),
+            vy_range_px_hr=(-16.0, 4.0),
+            id_prefix="jwst_miri",
+        )
+        console.print(
+            f"  JWST MIRI Shift-and-Stack: recovered {len(jwst_cands)} target(s) "
+            f"(injected {jwst_truth.diameter_m:.0f} m NEO at single-frame SNR {jwst_truth.single_frame_snr:.1f})"
+        )
+
+        synth_roman_dir = settings.data_dir / "synthetic_roman_wfi"
+        roman_paths, roman_truth = generate_synthetic_roman_wfi_sequence(synth_roman_dir)
+        roman_cands = run_image_detection(
+            roman_paths,
+            settings,
+            store,
+            method="diff",
+            xmatch=False,
+            id_prefix="roman_wfi",
+        )
+        console.print(
+            f"  Roman WFI ASDF (gwcs) Diff-Linker: recovered {len(roman_cands)} target(s) "
+            f"(injected fast {roman_truth.diameter_m:.0f} m NEO)"
+        )
+
+        console.print("[bold cyan]3/4 Querying live MAST archive for ecliptic JWST & Roman observations...[/bold cyan]")
+        mast = MASTClient(settings)
+        mast_rows = []
+        for mission in ("JWST", "ROMAN"):
+            try:
+                found = mast.search_ecliptic_observations(mission=mission, limit=6)
+                mast_rows.extend([asdict(r) for r in found])
+                console.print(f"  MAST {mission}: found {len(found)} public ecliptic observation(s)")
+            except Exception as exc:
+                console.print(f"  [yellow]MAST {mission} query skipped:[/yellow] {exc}")
+
+        console.print("[bold cyan]4/4 Generating interactive HTML vetting report & Parquet exports...[/bold cyan]")
+        generate_vetting_report(
+            store, output_path=output_html, live_server_mode=False, mast_summary=mast_rows
+        )
+        pq = store.export_parquet(settings.exports_dir / "parquet")
+        stats = store.summary_stats()
+
+    console.print(f"[bold green]Done![/bold green] Total catalog candidates: {stats['counts']['candidates']}")
+    console.print(f"Interactive HTML report: {output_html.resolve()}")
+    console.print(f"Parquet export dir:      {list(pq.values())[0].parent}")
