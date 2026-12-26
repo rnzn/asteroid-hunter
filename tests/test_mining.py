@@ -283,3 +283,93 @@ def test_aim2_duckdb_persistence_report_and_api(tmp_path: Path) -> None:
     data = r_api.json()
     assert len(data) == 1
     assert data[0]["designation"] == "101955"
+
+
+def test_1d_spectroscopy_band_fitting_m_s_and_ch() -> None:
+    from asteroid_hunter.mining.spectra import analyze_reflectance_spectrum
+
+    wl = np.linspace(0.45, 2.45, 160)
+
+    # 1. Classic featureless red metallic M-type continuum (+22%/um slope, no 1um/2um bands)
+    rf_m = 1.0 + 0.22 * (wl - 1.25)
+    sa_m = analyze_reflectance_spectrum("6178", wl, rf_m, instrument="IRTF/SpeX")
+    assert sa_m is not None
+    assert sa_m.slope_pct_per_um is not None and 18.0 <= sa_m.slope_pct_per_um <= 26.0
+    assert sa_m.band_1um_depth_pct is not None and abs(sa_m.band_1um_depth_pct) < 2.5
+    assert "metallic" in sa_m.spectral_verdict.lower()
+
+    # 2. Classic S-type stony asteroid with strong 1 um (14%) & 2 um (10%) olivine/pyroxene dips
+    rf_s = (
+        1.0
+        + 0.15 * (wl - 1.25)
+        - 0.14 * np.exp(-0.5 * ((wl - 0.96) / 0.08) ** 2)
+        - 0.10 * np.exp(-0.5 * ((wl - 1.95) / 0.10) ** 2)
+    )
+    sa_s = analyze_reflectance_spectrum("433", wl, rf_s, instrument="IRTF/SpeX")
+    assert sa_s is not None
+    assert sa_s.band_1um_depth_pct is not None and sa_s.band_1um_depth_pct >= 10.0
+    assert sa_s.band_2um_depth_pct is not None and sa_s.band_2um_depth_pct >= 6.0
+    assert "silicate" in sa_s.spectral_verdict.lower()
+
+    # 3. Hydrated Ch-type carbonaceous with 0.7 um phyllosilicate band (5%)
+    rf_ch = 1.0 - 0.02 * (wl - 1.25) - 0.055 * np.exp(-0.5 * ((wl - 0.70) / 0.04) ** 2)
+    sa_ch = analyze_reflectance_spectrum("19", wl, rf_ch, instrument="SMASS+SpeX")
+    assert sa_ch is not None
+    assert sa_ch.band_07um_depth_pct is not None and sa_ch.band_07um_depth_pct >= 3.5
+    assert "0.7" in sa_ch.spectral_verdict
+
+
+def test_mission_engineering_payloads_roundtrip_and_recon() -> None:
+    from asteroid_hunter.batch_hunt import _visit_key
+    from asteroid_hunter.mining.mission import (
+        compute_recon_observability,
+        compute_roundtrip_estimate,
+        compute_vehicle_payloads,
+    )
+
+    # Vehicle payload sanity check at C3=12 km^2/s^2, dv_arr=1.8 km/s, dv_total=5.4 km/s
+    vehs = compute_vehicle_payloads(c3_km2_s2=12.0, dv_arr_km_s=1.8, dv_total_km_s=5.4)
+    assert len(vehs) == 3
+    fh = next(v for v in vehs if "Falcon Heavy" in v.vehicle)
+    star = next(v for v in vehs if "Starship" in v.vehicle)
+    assert 5000.0 <= fh.delivered_chem_kg <= 12000.0
+    assert fh.delivered_sep_kg > fh.delivered_chem_kg
+    assert star.delivered_chem_kg > fh.delivered_chem_kg
+
+    # Round-trip return & 2027-2032 JWST FOR + Goldstone recon on Bennu elements
+    recon = compute_recon_observability(
+        a_au=1.12639,
+        e=0.20375,
+        inc_deg=6.0349,
+        om_deg=2.0609,
+        w_deg=66.2231,
+        ma_deg=101.7039,
+        epoch_mjd=55562.0,
+        h_mag=20.6,
+        diameter_m=490.0,
+    )
+    assert recon.best_close_approach_utc is not None
+    assert recon.min_earth_dist_au is not None and recon.min_earth_dist_au < 1.0
+    assert recon.jwst_best_window is not None and recon.jwst_windows_count >= 1
+    assert recon.goldstone_snr_est is not None and recon.goldstone_snr_est > 0
+
+    rt = compute_roundtrip_estimate(
+        a_au=1.12639,
+        e=0.20375,
+        inc_deg=6.0349,
+        om_deg=2.0609,
+        w_deg=66.2231,
+        ma_deg=101.7039,
+        epoch_mjd=55562.0,
+        outbound_depart_utc="2030-10-04",
+        outbound_arrive_utc="2031-05-02",
+        dv_outbound_km_s=5.18,
+    )
+    assert rt is not None
+    assert rt.dv_roundtrip_km_s > rt.dv_outbound_km_s
+    assert rt.earth_entry_km_s <= 14.5
+
+    # Batch hunter MAST visit grouping sanity check
+    assert _visit_key("jw07041001001_02101_00001_mirimage") == "jw07041001001_02101"
+    assert _visit_key("jw07041001001_02101_00004_mirimage") == "jw07041001001_02101"
+

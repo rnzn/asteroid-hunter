@@ -209,6 +209,8 @@ class MiningProspectRecord(BaseModel):
     references_json: str | None = None
     caveats_json: str | None = None
     porkchop_json: str | None = None
+    spectral_analysis_json: str | None = None
+    mission_plan_json: str | None = None
     updated_utc: str = Field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )
@@ -381,6 +383,8 @@ CREATE TABLE IF NOT EXISTS mining_prospects (
     references_json VARCHAR,
     caveats_json VARCHAR,
     porkchop_json VARCHAR,
+    spectral_analysis_json VARCHAR,
+    mission_plan_json VARCHAR,
     updated_utc VARCHAR NOT NULL
 );
 """
@@ -397,5 +401,7 @@ MIGRATIONS_SQL = (
     "ALTER TABLE mining_prospects ADD COLUMN IF NOT EXISTS est_nickel_tonnes DOUBLE",
     "ALTER TABLE mining_prospects ADD COLUMN IF NOT EXISTS est_cobalt_tonnes DOUBLE",
     "ALTER TABLE mining_prospects ADD COLUMN IF NOT EXISTS est_pgm_tonnes DOUBLE",
+    "ALTER TABLE mining_prospects ADD COLUMN IF NOT EXISTS spectral_analysis_json VARCHAR",
+    "ALTER TABLE mining_prospects ADD COLUMN IF NOT EXISTS mission_plan_json VARCHAR",
 )
 

@@ -329,6 +329,7 @@ def scan_mining(
         f"SBDB characterized={summary['sbdb_characterized_pool']} (X/M/E/P={summary['sbdb_xm_total_screened']}), "
         f"NHATS pool={summary['nhats_accessible_pool']}, "
         f"Enriched={summary['enriched_prospects']}, "
+        f"1D Spectra={summary.get('smass_1d_spectra_count', 0)}, "
         f"Radar-measured={summary['radar_measured_count']} (confirmed metal={summary['radar_confirmed_metal_count']}), "
         f"Windows={summary['launch_windows_stored']}, "
         f"JWST={summary['jwst_spectra_linked']}"
@@ -387,4 +388,109 @@ def mining_report(
         pq = store.export_parquet(settings.exports_dir / "parquet")
     console.print(f"[green]Mining HTML dashboard written to:[/green] {output_html.resolve()}")
     console.print(f"[cyan]Parquet tables exported to:[/cyan] {list(pq.values())[0].parent}")
+
+
+@app.command("mission-plan")
+def mission_plan(
+    designation: str = typer.Argument(..., help="Asteroid designation (e.g. 433953, 6178, 363067, 101955)"),
+    data_dir: Optional[Path] = typer.Option(None, help="Override data directory"),
+) -> None:
+    """Print detailed 1D spectroscopy, launch-vehicle payloads, round-trip Δv, and 2027-2032 recon windows."""
+    import json
+
+    settings = _load_settings(data_dir)
+    with CatalogStore(settings.db_path) as store:
+        matches = [
+            p
+            for p in store.list_mining_prospects(limit=500)
+            if p.designation.lower() == designation.strip().lower()
+            or designation.strip().lower() in p.fullname.lower()
+        ]
+    if not matches:
+        console.print(f"[red]Prospect '{designation}' not found in DuckDB. Run `asteroid-hunter scan-mining` first.[/red]")
+        raise typer.Exit(code=1)
+
+    p = matches[0]
+    console.print(f"[bold cyan]{p.fullname}[/bold cyan] ({p.resource_tier} | {p.tax_class})")
+    console.print(
+        f"Scores: Balanced={p.mining_score:.1f} | Metals={p.metals_score:.1f} | Water={p.water_score:.1f} | "
+        f"Credibility={p.composition_confidence:.0f}%"
+    )
+    if p.spectral_analysis_json:
+        sa = json.loads(p.spectral_analysis_json)
+        console.print(
+            f"[green]1D Spectrum ({sa['instrument']}):[/green] {sa['spectral_verdict']} "
+            f"(slope={sa['slope_pct_per_um']}%/μm, B0.7={sa['band_07um_depth_pct']}%, "
+            f"B1={sa['band_1um_depth_pct']}%, B2={sa['band_2um_depth_pct']}%)"
+        )
+    if p.mission_plan_json:
+        mp = json.loads(p.mission_plan_json)
+        tbl = Table(title="Delivered Prospecting / Mining Payload by Launch Vehicle")
+        for col in ("Vehicle", "C3 Injected (kg)", "Chemical Delivered (kg)", "SEP Delivered (kg)"):
+            tbl.add_column(col)
+        for v in mp.get("vehicle_payloads") or []:
+            tbl.add_row(
+                v["vehicle"],
+                f"{v['injected_mass_kg']:,.0f}",
+                f"{v['delivered_chem_kg']:,.0f}",
+                f"{v['delivered_sep_kg']:,.0f}",
+            )
+        console.print(tbl)
+        if mp.get("roundtrip"):
+            rt = mp["roundtrip"]
+            console.print(
+                f"[bold green]Round-Trip Return:[/bold green] Depart {rt['outbound_depart_utc']} → Stay {rt['stay_days']}d → "
+                f"Return {rt['return_depart_utc']} → Earth {rt['return_arrive_utc']} "
+                f"(Total Δv={rt['dv_roundtrip_km_s']} km/s, Entry={rt['earth_entry_km_s']} km/s)"
+            )
+        console.print(
+            f"[cyan]2027–2032 Recon:[/cyan] Close Approach {mp.get('best_close_approach_utc')} "
+            f"(Δ={mp.get('min_earth_dist_au')} AU, Goldstone est. SNR={mp.get('goldstone_snr_est')} [{mp.get('goldstone_feasibility')}])"
+        )
+        console.print(f"[cyan]Best JWST FOR Window (85°–135°):[/cyan] {mp.get('jwst_best_window') or '—'}")
+        console.print(f"[cyan]Best Ground / IRTF SpeX Window:[/cyan] {mp.get('irtf_spex_window') or '—'}")
+
+
+@app.command("batch-hunt")
+def batch_hunt(
+    mission: str = typer.Option("JWST", help="Mission: JWST or ROMAN"),
+    max_ecliptic_lat: float = typer.Option(12.0, help="Max |ecliptic latitude| in degrees"),
+    max_visits: int = typer.Option(8, help="Max multi-exposure MAST visits to scan"),
+    min_exposures: int = typer.Option(4, help="Min exposures required per visit"),
+    max_frames: int = typer.Option(8, help="Max frames to download per visit"),
+    method: str = typer.Option("both", help="Detector: diff, shift_stack, or both"),
+    no_xmatch: bool = typer.Option(False, help="Skip online SkyBoT/Horizons cross-match"),
+    output_html: Path = typer.Option(
+        Path("outputs/batch_vetting_report.html"), help="Destination HTML vetting report"
+    ),
+    data_dir: Optional[Path] = typer.Option(None, help="Override data directory"),
+) -> None:
+    """Run Aim 1 turnkey GPU/CPU batch hunt across multiple public ecliptic JWST/Roman visits."""
+    from asteroid_hunter.batch_hunt import run_batch_hunt
+
+    settings = _load_settings(data_dir)
+    console.print(
+        f"[bold cyan]Starting Aim 1 Batch Hunt ({mission.upper()}, up to {max_visits} ecliptic visits)...[/bold cyan]"
+    )
+    with CatalogStore(settings.db_path) as store:
+        res = run_batch_hunt(
+            settings,
+            store,
+            mission=mission,
+            max_ecliptic_lat_deg=max_ecliptic_lat,
+            max_visits=max_visits,
+            min_exposures_per_visit=min_exposures,
+            max_frames_per_visit=max_frames,
+            method=method,
+            xmatch=not no_xmatch,
+            output_html=output_html,
+        )
+    console.print(
+        f"[green]Batch hunt complete on {res['device']}:[/green] "
+        f"scanned {res['visits_scanned']}/{res['visits_found']} visits, "
+        f"recovered {res['total_candidates']} candidate(s) ({res['uncataloged_candidates']} uncataloged)"
+    )
+    if res["ades_exported"]:
+        console.print(f"[cyan]Exported {len(res['ades_exported'])} MPC ADES packet(s)[/cyan]")
+    console.print(f"[green]Vetting dashboard:[/green] {output_html.resolve()}")
 

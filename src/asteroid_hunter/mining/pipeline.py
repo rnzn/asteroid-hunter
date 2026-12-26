@@ -17,14 +17,22 @@ import json
 import re
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from statistics import median
 from typing import Any
 
 from asteroid_hunter.config import Settings
 from asteroid_hunter.mining.composition import (
+    ResourceTier,
     assess_composition,
     compute_radar_albedo,
+)
+from asteroid_hunter.mining.mission import (
+    ReconObservabilityPlan,
+    compute_recon_observability,
+    compute_roundtrip_estimate,
+    compute_vehicle_payloads,
 )
 from asteroid_hunter.mining.sources import (
     NHATSClient,
@@ -35,6 +43,7 @@ from asteroid_hunter.mining.sources import (
     SsODNetEnrichment,
     fetch_jwst_spectra_batch,
 )
+from asteroid_hunter.mining.spectra import SMASSCatalogClient, SpectralAnalysis
 from asteroid_hunter.mining.windows import (
     LaunchWindowEstimate,
     compute_lambert_windows,
@@ -305,10 +314,12 @@ def _enrich_single_target(
     sh_dv_km_s: float | None,
     nhats_client: NHATSClient,
     ssodnet_client: SsODNetClient,
+    smass_client: SMASSCatalogClient,
     jwst_hits: list[dict[str, Any]],
     *,
     fetch_nhats_detail: bool = False,
     compute_porkchop: bool = False,
+    fetch_1d_spectrum: bool = True,
 ) -> tuple[
     MiningProspectRecord,
     TaxonomyRecord,
@@ -320,10 +331,14 @@ def _enrich_single_target(
         or (nhats_row.fullname if nhats_row else None)
         or designation
     )
+    prov = _extract_provisional(fullname)
 
-    # 1. Live per-target enrichments (SsODNet literature + planetary radar; NHATS detail when relevant)
+    # 1. Live per-target enrichments (SsODNet literature + planetary radar; NHATS detail; SMASS 1D spectrum)
     ssodnet = ssodnet_client.fetch_enrichment(designation)
     nhats_detail = nhats_client.fetch_target_detail(designation) if fetch_nhats_detail else None
+    spec_analysis: SpectralAnalysis | None = (
+        smass_client.fetch_best_spectrum(designation, provisional=prov) if fetch_1d_spectrum else None
+    )
 
     # 2. Merge physical measurements & planetary radar cross-match
     tax_raw = _select_tax_class(sbdb_row, ssodnet)
@@ -374,6 +389,29 @@ def _enrich_single_target(
         comp.caveats.append(
             "Radar albedo uses H-magnitude/median diameter estimate; refine with direct radar/thermal size."
         )
+
+    # Direct 1D reflectance spectrum cross-check (catches silicate bands in X-candidates & confirms featureless M/X!)
+    if spec_analysis is not None:
+        b1 = spec_analysis.band_1um_depth_pct
+        b07 = spec_analysis.band_07um_depth_pct
+        sl = spec_analysis.slope_pct_per_um
+        comp.evidence_summary = f"{comp.evidence_summary}; 1D {spec_analysis.instrument}: {spec_analysis.spectral_verdict}"
+        if comp.resource_tier == ResourceTier.METALS_PGM:
+            if b1 is not None and b1 >= 6.5:
+                comp.caveats.append(
+                    f"Direct 1D spectrum shows strong 1 μm silicate absorption (Band I = {b1:.1f}%) — argues against a pure iron core; likely silicate-rich or stony-iron."
+                )
+                comp.metal_value_score = max(35.0, comp.metal_value_score - 22.0)
+            elif b1 is not None and b1 < 3.0 and (sl is not None and sl >= 10.0):
+                comp.composition_confidence = min(100.0, round(comp.composition_confidence + 10.0, 1))
+        elif comp.resource_tier == ResourceTier.WATER_VOLATILES:
+            if b07 is not None and b07 >= 2.5:
+                comp.composition_confidence = min(100.0, round(comp.composition_confidence + 10.0, 1))
+                comp.water_value_score = min(100.0, round(comp.water_value_score + 6.0, 1))
+            else:
+                comp.composition_confidence = min(100.0, round(comp.composition_confidence + 4.0, 1))
+        else:
+            comp.composition_confidence = min(100.0, round(comp.composition_confidence + 4.0, 1))
 
     # 4. Launch Windows: Future (>= 2027-01-01) NASA JPL NHATS + 2027-2036 Lambert 2-body solver
     window_records: list[LaunchWindowRecord] = []
@@ -436,7 +474,7 @@ def _enrich_single_target(
 
     lambert_windows: list[LaunchWindowEstimate] = []
     porkchop: dict[str, Any] | None = None
-    if (
+    has_elements = bool(
         sbdb_row
         and sbdb_row.a_au is not None
         and sbdb_row.e is not None
@@ -445,20 +483,22 @@ def _enrich_single_target(
         and sbdb_row.w_deg is not None
         and sbdb_row.ma_deg is not None
         and sbdb_row.epoch_mjd is not None
-    ):
-        outer_neo = sbdb_row.a_au > 1.6
+    )
+    if has_elements:
+        assert sbdb_row is not None
+        outer_neo = sbdb_row.a_au > 1.6  # type: ignore[operator]
         if compute_porkchop:
             tof_grid = (120, 180, 240, 310, 390, 480, 580) if outer_neo else (100, 140, 180, 220, 260, 310, 360)
         else:
             tof_grid = (160, 240, 340, 460, 580) if outer_neo else (130, 190, 250, 320)
         lambert_windows, porkchop = compute_lambert_windows(
-            a_au=sbdb_row.a_au,
-            e=sbdb_row.e,
-            inc_deg=sbdb_row.inc_deg,
-            om_deg=sbdb_row.om_deg,
-            w_deg=sbdb_row.w_deg,
-            ma_deg=sbdb_row.ma_deg,
-            epoch_mjd=sbdb_row.epoch_mjd,
+            a_au=sbdb_row.a_au,  # type: ignore[arg-type]
+            e=sbdb_row.e,  # type: ignore[arg-type]
+            inc_deg=sbdb_row.inc_deg,  # type: ignore[arg-type]
+            om_deg=sbdb_row.om_deg,  # type: ignore[arg-type]
+            w_deg=sbdb_row.w_deg,  # type: ignore[arg-type]
+            ma_deg=sbdb_row.ma_deg,  # type: ignore[arg-type]
+            epoch_mjd=sbdb_row.epoch_mjd,  # type: ignore[arg-type]
             start_mjd=61406.0,  # 2027-01-01
             years=9.0,  # 2027-2036
             dep_step_days=28.0 if compute_porkchop else 42.0,
@@ -511,6 +551,54 @@ def _enrich_single_target(
     elif sh_dv_km_s is not None:
         best_dv_km_s = sh_dv_km_s
         best_dv_source = "SHOEMAKER_HELIN (analytical)"
+
+    # 5. Mission Engineering: Launch Vehicle Payloads + Round-Trip Return + 2027-2032 Recon Windows
+    mission_plan: ReconObservabilityPlan | None = None
+    if has_elements:
+        assert sbdb_row is not None
+        mission_plan = compute_recon_observability(
+            a_au=sbdb_row.a_au,  # type: ignore[arg-type]
+            e=sbdb_row.e,  # type: ignore[arg-type]
+            inc_deg=sbdb_row.inc_deg,  # type: ignore[arg-type]
+            om_deg=sbdb_row.om_deg,  # type: ignore[arg-type]
+            w_deg=sbdb_row.w_deg,  # type: ignore[arg-type]
+            ma_deg=sbdb_row.ma_deg,  # type: ignore[arg-type]
+            epoch_mjd=sbdb_row.epoch_mjd,  # type: ignore[arg-type]
+            h_mag=h_mag,
+            diameter_m=diam_m,
+        )
+        if not next_obs_window and mission_plan.irtf_spex_window:
+            next_obs_window = mission_plan.irtf_spex_window
+        if not radar_obs_window and mission_plan.best_close_approach_utc:
+            radar_obs_window = (
+                f"CA {mission_plan.best_close_approach_utc} "
+                f"(Δ={mission_plan.min_earth_dist_au:.3f} AU, est. SNR {mission_plan.goldstone_snr_est})"
+            )
+        if best_lambert is not None:
+            rt = compute_roundtrip_estimate(
+                a_au=sbdb_row.a_au,  # type: ignore[arg-type]
+                e=sbdb_row.e,  # type: ignore[arg-type]
+                inc_deg=sbdb_row.inc_deg,  # type: ignore[arg-type]
+                om_deg=sbdb_row.om_deg,  # type: ignore[arg-type]
+                w_deg=sbdb_row.w_deg,  # type: ignore[arg-type]
+                ma_deg=sbdb_row.ma_deg,  # type: ignore[arg-type]
+                epoch_mjd=sbdb_row.epoch_mjd,  # type: ignore[arg-type]
+                outbound_depart_utc=best_lambert.depart_utc,
+                outbound_arrive_utc=best_lambert.arrive_utc,
+                dv_outbound_km_s=best_lambert.dv_total_km_s,
+            )
+            if rt is not None:
+                mission_plan.roundtrip = asdict(rt)
+    else:
+        mission_plan = ReconObservabilityPlan()
+
+    dv_arr_for_veh = best_lambert.dv_arr_rend_km_s if best_lambert else None
+    payloads = compute_vehicle_payloads(
+        c3_km2_s2=best_c3,
+        dv_arr_km_s=dv_arr_for_veh,
+        dv_total_km_s=best_dv_km_s,
+    )
+    mission_plan.vehicle_payloads = [asdict(v) for v in payloads]
 
     syn_yr = synodic_period_years(sbdb_row.a_au) if (sbdb_row and sbdb_row.a_au) else None
 
@@ -580,6 +668,8 @@ def _enrich_single_target(
         references_json=json.dumps(ssodnet.references),
         caveats_json=json.dumps(comp.caveats),
         porkchop_json=json.dumps(porkchop) if porkchop else None,
+        spectral_analysis_json=json.dumps(asdict(spec_analysis)) if spec_analysis else None,
+        mission_plan_json=json.dumps(asdict(mission_plan)) if mission_plan else None,
         updated_utc=now_iso,
     )
 
@@ -595,6 +685,19 @@ def _enrich_single_target(
     )
 
     spectra: list[SpectrumRecord] = []
+    if spec_analysis is not None:
+        spectra.append(
+            SpectrumRecord(
+                spectrum_id=f"SMASS:{designation}",
+                designation=designation,
+                instrument=spec_analysis.instrument,
+                wavelength_um_json=json.dumps(spec_analysis.wavelength_um),
+                reflectance_json=json.dumps(spec_analysis.reflectance),
+                band_3um_depth=spec_analysis.band_3um_depth_pct,
+                source_ref=spec_analysis.source_url,
+                ingested_utc=now_iso,
+            )
+        )
     for hit in jwst_hits[:3]:
         obs_id = str(hit.get("obs_id") or hit.get("target_name") or "jwst_spec")
         inst = str(hit.get("instrument_name") or "JWST/NIRSpec")
@@ -627,6 +730,8 @@ def run_mining_scan(
     nhats_client = NHATSClient(settings)
     sbdb_client = SBDBPhysicalClient(settings)
     ssodnet_client = SsODNetClient(settings)
+    smass_client = SMASSCatalogClient(settings)
+    smass_client.load_index()
 
     errors: list[str] = []
     nhats_targets: list[NHATSTarget] = []
@@ -799,9 +904,11 @@ def run_mining_scan(
                 sh_dv_by_pdes.get(des),
                 nhats_client,
                 ssodnet_client,
+                smass_client,
                 jwst_map.get(des, []),
                 fetch_nhats_detail=(nt is not None or des in bench_set),
                 compute_porkchop=(des in porkchop_targets),
+                fetch_1d_spectrum=True,
             ): des
             for des, (nt, sb) in selected.items()
         }
@@ -831,12 +938,15 @@ def run_mining_scan(
     by_tier: dict[str, int] = {}
     radar_measured = 0
     radar_confirmed_metal = 0
+    smass_1d_count = 0
     for p in prospects:
         by_tier[p.resource_tier] = by_tier.get(p.resource_tier, 0) + 1
         if p.radar_albedo is not None or p.radar_cpr is not None:
             radar_measured += 1
         if p.radar_metal_confirmed:
             radar_confirmed_metal += 1
+        if p.spectral_analysis_json:
+            smass_1d_count += 1
 
     return {
         "nhats_accessible_pool": len(nhats_targets),
@@ -847,8 +957,9 @@ def run_mining_scan(
         "enriched_prospects": len(prospects),
         "radar_measured_count": radar_measured,
         "radar_confirmed_metal_count": radar_confirmed_metal,
+        "smass_1d_spectra_count": smass_1d_count,
         "launch_windows_stored": len(all_windows),
-        "jwst_spectra_linked": len(all_spectra),
+        "jwst_spectra_linked": sum(1 for s in all_spectra if s.spectrum_id.startswith("JWST")),
         "by_tier": by_tier,
         "errors": errors,
     }

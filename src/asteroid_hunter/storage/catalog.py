@@ -379,11 +379,12 @@ class CatalogStore:
             est_nickel_tonnes, est_cobalt_tonnes, est_pgm_tonnes,
             spin_feasibility, has_jwst_spectrum,
             next_obs_window, radar_obs_window, evidence_summary,
-            references_json, caveats_json, porkchop_json, updated_utc
+            references_json, caveats_json, porkchop_json,
+            spectral_analysis_json, mission_plan_json, updated_utc
         ) VALUES (
             ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
             ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-            ?, ?, ?, ?, ?
+            ?, ?, ?, ?, ?, ?, ?
         )
         """
         rows = [
@@ -440,6 +441,8 @@ class CatalogStore:
                 r.references_json,
                 r.caveats_json,
                 r.porkchop_json,
+                r.spectral_analysis_json,
+                r.mission_plan_json,
                 r.updated_utc,
             )
             for r in records

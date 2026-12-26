@@ -78,6 +78,8 @@ def _serialize_prospect(
         "references": _safe_json_loads(p.references_json, []),
         "caveats": _safe_json_loads(p.caveats_json, []),
         "porkchop": _safe_json_loads(p.porkchop_json, None),
+        "spectral_analysis": _safe_json_loads(p.spectral_analysis_json, None),
+        "mission_plan": _safe_json_loads(p.mission_plan_json, None),
         "windows": [
             {
                 "depart_utc": w.depart_utc,
@@ -615,16 +617,16 @@ function initKPIs() {{
   const radarMeasured = ps.filter(p => p.radar_albedo != null || p.radar_cpr != null).length;
   const radarMetal = ps.filter(p => p.radar_metal_confirmed).length;
   const waterHi = ps.filter(p => p.resource_tier === "WATER_VOLATILES" && p.composition_confidence >= 60).length;
-  const jwst = ps.filter(p => p.has_jwst_spectrum).length;
+  const spec1d = ps.filter(p => p.spectral_analysis && p.spectral_analysis.wavelength_um).length;
   const sbdbTotal = DATA.scan_meta.sbdb_characterized_pool || ps.length;
   const xmTotal = DATA.scan_meta.sbdb_xm_total_screened || "—";
 
   const cards = [
     ["SBDB NEOs Screened", sbdbTotal, `${{ps.length}} deeply enriched (all ${{xmTotal}} X/M/E/P)`, "#e6edf7"],
     ["Metals / PGM Targets", metals, `${{radarMetal}} radar-confirmed metallic cores`, "var(--metal)"],
+    ["1D Spectra Fitted", spec1d, "MIT SMASS / IRTF SpeX 0.4–2.5 μm", "#6ee7b7"],
     ["Planetary Radar Cross-Match", radarMeasured, "Arecibo / Goldstone σ̂_OC & μ_c", "#fde68a"],
     ["Credible Water Targets", waterHi, "Hydrated C/B/Ch/P (cred ≥ 60%)", "var(--water)"],
-    ["JWST Archive Spectra", jwst, "Public MAST CAOM spectra linked", "#6ee7b7"],
     ["2027–2036 Windows", ps.reduce((a, p) => a + (p.windows?.length || 0), 0), "Future NHATS + 2-Body Lambert", "var(--silicate)"]
   ];
   document.getElementById("kpiGrid").innerHTML = cards.map(([l, v, h, c]) => `
@@ -866,6 +868,60 @@ function renderTable() {{
   }}).join("");
 }}
 
+function renderSpectrumSVG(sa) {{
+  if (!sa || !sa.wavelength_um || !sa.wavelength_um.length) return "";
+  const wls = sa.wavelength_um, rfs = sa.reflectance;
+  const W = 500, H = 165, padL = 40, padR = 14, padT = 14, padB = 26;
+  const plotW = W - padL - padR, plotH = H - padT - padB;
+  const minW = Math.min(0.4, wls[0]), maxW = Math.max(2.5, wls[wls.length - 1]);
+  const minR = Math.max(0.4, Math.min(...rfs) - 0.08);
+  const maxR = Math.min(2.2, Math.max(...rfs) + 0.08);
+  const xOf = w => padL + ((w - minW) / (maxW - minW)) * plotW;
+  const yOf = r => padT + (1 - (r - minR) / Math.max(0.15, maxR - minR)) * plotH;
+
+  let svg = `<svg viewBox="0 0 ${{W}} ${{H}}" style="width:100%; height:auto; display:block; background:#0d1426; border:1px solid var(--border); border-radius:8px; margin-top:6px;">`;
+  // Diagnostic absorption bands: 0.7 um hydration, 1.0 um Band I silicate, 1.95 um Band II silicate
+  const bands = [
+    [0.65, 0.75, "rgba(56,189,248,0.16)", "0.7μm H₂O"],
+    [0.90, 1.08, "rgba(167,139,250,0.16)", "1μm Sil"],
+    [1.82, 2.08, "rgba(167,139,250,0.14)", "2μm Sil"]
+  ];
+  bands.forEach(([a, b, fill, lbl]) => {{
+    if (b >= minW && a <= maxW) {{
+      const x1 = xOf(Math.max(minW, a)), x2 = xOf(Math.min(maxW, b));
+      svg += `<rect x="${{x1.toFixed(1)}}" y="${{padT}}" width="${{Math.max(2, x2 - x1).toFixed(1)}}" height="${{plotH}}" fill="${{fill}}"/>`;
+      svg += `<text x="${{((x1 + x2) / 2).toFixed(1)}}" y="${{padT + 10}}" fill="#93a4c3" font-size="8.5" text-anchor="middle">${{lbl}}</text>`;
+    }}
+  }});
+  for (let w = 0.5; w <= maxW + 0.01; w += 0.5) {{
+    const x = xOf(w);
+    svg += `<line x1="${{x.toFixed(1)}}" y1="${{padT}}" x2="${{x.toFixed(1)}}" y2="${{H - padB}}" stroke="#1e293b" stroke-width="1"/>`;
+    svg += `<text x="${{x.toFixed(1)}}" y="${{H - 8}}" fill="#93a4c3" font-size="9.5" text-anchor="middle">${{w.toFixed(1)}} μm</text>`;
+  }}
+  const yMid = yOf(1.0);
+  if (yMid >= padT && yMid <= H - padB) {{
+    svg += `<line x1="${{padL}}" y1="${{yMid.toFixed(1)}}" x2="${{W - padR}}" y2="${{yMid.toFixed(1)}}" stroke="#334155" stroke-dasharray="3 3" stroke-width="1"/>`;
+    svg += `<text x="${{padL - 5}}" y="${{(yMid + 3).toFixed(1)}}" fill="#93a4c3" font-size="9" text-anchor="end">1.0</text>`;
+  }}
+  const pts = wls.map((w, i) => `${{xOf(w).toFixed(1)}},${{yOf(rfs[i]).toFixed(1)}}`).join(" ");
+  svg += `<polyline fill="none" stroke="#38bdf8" stroke-width="1.8" points="${{pts}}"/>`;
+  svg += `</svg>`;
+
+  const pills = [
+    sa.slope_pct_per_um != null ? `Slope: <b>${{sa.slope_pct_per_um > 0 ? "+" : ""}}${{sa.slope_pct_per_um}}%/μm</b>` : "",
+    sa.band_07um_depth_pct != null ? `0.7μm: <b>${{sa.band_07um_depth_pct}}%</b>` : "",
+    sa.band_1um_depth_pct != null ? `Band I (1μm): <b>${{sa.band_1um_depth_pct}}%</b>` : "",
+    sa.band_2um_depth_pct != null ? `Band II (2μm): <b>${{sa.band_2um_depth_pct}}%</b>` : ""
+  ].filter(Boolean).join(" · ");
+
+  return `
+    <div class="section-h">1D Reflectance Spectrum (${{esc(sa.instrument)}})</div>
+    <div style="font-size:11.5px; color:#cbd5e1; margin-bottom:2px;">${{esc(sa.spectral_verdict)}}</div>
+    <div style="font-size:11px; color:var(--muted);">${{pills}}</div>
+    ${{svg}}
+  `;
+}}
+
 function renderInspector() {{
   const p = DATA.prospects.find(x => x.designation === selectedDes);
   const el = document.getElementById("inspectorPanel");
@@ -875,19 +931,49 @@ function renderInspector() {{
     ? `<div style="margin-top:6px; font-size:11px; color:var(--muted);"><b>SsODNet Refs:</b> ${{p.references.map(esc).join(" · ")}}</div>`
     : "";
   const jwstHtml = (p.spectra && p.spectra.length)
-    ? `<div style="margin-top:6px; font-size:11.5px; color:#6ee7b7;"><b>JWST Archive:</b> ${{p.spectra.map(s => esc(s.instrument + " — " + s.source_ref)).join("; ")}}</div>`
+    ? `<div style="margin-top:6px; font-size:11.5px; color:#6ee7b7;"><b>Linked Spectra:</b> ${{p.spectra.map(s => esc(s.instrument)).join("; ")}}</div>`
     : "";
   const caveatsHtml = (p.caveats && p.caveats.length)
     ? `<div class="section-h">Scientific Caveats &amp; Verification Needs</div>
        <div class="caveat-box"><ul>${{p.caveats.map(c => `<li>${{esc(c)}}</li>`).join("")}}</ul></div>`
     : "";
-  const reconHtml = (p.next_obs_window || p.radar_obs_window)
-    ? `<div class="section-h">Upcoming Precursor Reconnaissance Windows</div>
-       <div class="kv-grid">
-         <div class="kv"><div class="k">Optical / NIR Window</div><div class="v" style="font-size:11.5px">${{esc(p.next_obs_window || "—")}}</div></div>
-         <div class="kv"><div class="k">Goldstone Radar Window</div><div class="v" style="font-size:11.5px">${{esc(p.radar_obs_window || "—")}}</div></div>
-       </div>`
-    : "";
+
+  const specHtml = renderSpectrumSVG(p.spectral_analysis);
+
+  const mp = p.mission_plan || null;
+  let missionHtml = "";
+  if (mp) {{
+    const vehRows = (mp.vehicle_payloads || []).map(v => `
+      <tr>
+        <td><b>${{esc(v.vehicle)}}</b></td>
+        <td>${{v.injected_mass_kg.toLocaleString()}} kg</td>
+        <td style="color:var(--metal); font-weight:700">${{v.delivered_chem_kg.toLocaleString()}} kg</td>
+        <td style="color:var(--ok); font-weight:700">${{v.delivered_sep_kg.toLocaleString()}} kg</td>
+      </tr>
+    `).join("");
+
+    const rt = mp.roundtrip;
+    const rtHtml = rt ? `
+      <div class="evidence-box" style="margin-top:8px; border-color:rgba(16,185,129,0.4); background:rgba(16,185,129,0.07);">
+        <b>Round-Trip Sample/Ore Return:</b> Depart <b>${{esc(rt.outbound_depart_utc)}}</b> → Stay ${{rt.stay_days}}d → Return <b>${{esc(rt.return_depart_utc)}}</b> → Earth Entry ${{esc(rt.return_arrive_utc)}} (${{rt.earth_entry_km_s}} km/s)<br/>
+        Total Round-Trip Δv: <b>${{rt.dv_roundtrip_km_s}} km/s</b> (Outbound ${{rt.dv_outbound_km_s}} + Return ${{rt.dv_return_km_s}}) · Duration: ${{rt.total_mission_days}} days
+      </div>` : "";
+
+    const reconGrid = `
+      <div class="kv-grid" style="margin-top:8px;">
+        <div class="kv"><div class="k">2027–2032 Close Approach &amp; Goldstone SNR</div><div class="v" style="font-size:11.5px">${{mp.best_close_approach_utc ? `${{mp.best_close_approach_utc}} (Δ=${{mp.min_earth_dist_au}} AU · SNR ~${{mp.goldstone_snr_est}} · ${{mp.goldstone_feasibility}})` : "—"}}</div></div>
+        <div class="kv"><div class="k">Best JWST FOR Window (85°–135° Elong.)</div><div class="v" style="font-size:11.5px; color:#6ee7b7">${{esc(mp.jwst_best_window || "—")}}</div></div>
+        <div class="kv"><div class="k">Best Ground / IRTF SpeX Window</div><div class="v" style="font-size:11.5px">${{esc(mp.irtf_spex_window || p.next_obs_window || "—")}}</div></div>
+        <div class="kv"><div class="k">NHATS Radar / Optical Schedule</div><div class="v" style="font-size:11.5px">${{esc(p.radar_obs_window || "—")}}</div></div>
+      </div>`;
+
+    missionHtml = `
+      <div class="section-h">Mission Engineering &amp; 2027–2032 Precursor Recon</div>
+      ${{vehRows ? `<table class="win-table"><thead><tr><th>Launch Vehicle</th><th>C₃ Injected</th><th>Chem Delivered</th><th>SEP Delivered</th></tr></thead><tbody>${{vehRows}}</tbody></table>` : ""}}
+      ${{rtHtml}}
+      ${{reconGrid}}
+    `;
+  }}
 
   const winRows = (p.windows || []).slice(0, 8).map(w => `
     <tr>
@@ -943,6 +1029,9 @@ function renderInspector() {{
       <div class="kv"><div class="k">Spin / Orbit (a / e / i)</div><div class="v" style="font-size:11.5px"><span class="spin-${{p.spin_feasibility}}">${{p.rot_period_hr != null ? p.rot_period_hr.toFixed(1) + "h" : "?"}}</span> · ${{p.a_au != null ? `${{p.a_au.toFixed(2)}}AU / ${{p.e?.toFixed(2)}} / ${{p.inc_deg?.toFixed(1)}}°` : "—"}}</div></div>
     </div>
 
+    ${{specHtml}}
+    ${{missionHtml}}
+
     <div class="section-h">Composition &amp; Radar Evidence</div>
     <div class="evidence-box">
       ${{esc(p.evidence_summary)}}
@@ -951,7 +1040,6 @@ function renderInspector() {{
     </div>
 
     ${{caveatsHtml}}
-    ${{reconHtml}}
 
     <div class="section-h">2027–2036 Launch Windows (${{(p.windows || []).length}})</div>
     ${{winRows ? `
