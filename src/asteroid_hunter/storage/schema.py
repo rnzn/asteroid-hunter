@@ -119,6 +119,90 @@ class CandidateRecord(BaseModel):
             return {}
 
 
+class TaxonomyRecord(BaseModel):
+    designation: str
+    tax_class: str | None = None
+    albedo_pv: float | None = None
+    radar_albedo: float | None = None
+    rotation_period_hr: float | None = None
+    composition_confidence: float | None = None
+    resource_tier: str | None = None
+    updated_utc: str = Field(
+        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+    )
+
+
+class SpectrumRecord(BaseModel):
+    spectrum_id: str
+    designation: str
+    instrument: str
+    wavelength_um_json: str | None = None
+    reflectance_json: str | None = None
+    band_3um_depth: float | None = None
+    source_ref: str | None = None
+    ingested_utc: str = Field(
+        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+    )
+
+
+class LaunchWindowRecord(BaseModel):
+    window_id: str
+    designation: str
+    depart_utc: str
+    arrive_utc: str
+    delta_v_km_s: float
+    tof_days: float
+    mission_type: str | None = None
+    source_model: str | None = None
+
+
+class MiningProspectRecord(BaseModel):
+    designation: str
+    fullname: str
+    resource_tier: str
+    tax_class: str
+    albedo_pv: float | None = None
+    diameter_m: float | None = None
+    rot_period_hr: float | None = None
+    density_kg_m3: float | None = None
+    radar_albedo: float | None = None
+    orbit_condition_code: int | None = None
+    h_mag: float | None = None
+    a_au: float | None = None
+    e: float | None = None
+    inc_deg: float | None = None
+    earth_moid_au: float | None = None
+    composition_confidence: float = 0.0
+    resource_value_score: float = 0.0
+    accessibility_score: float = 0.0
+    feasibility_score: float = 0.0
+    mining_score: float = 0.0
+    best_dv_km_s: float | None = None
+    best_launch_utc: str | None = None
+    best_arrive_utc: str | None = None
+    best_tof_days: float | None = None
+    best_c3_km2_s2: float | None = None
+    best_dv_source: str | None = None
+    n_viable_trajectories: int = 0
+    synodic_period_yr: float | None = None
+    water_mass_frac_pct: float = 0.0
+    metal_mass_frac_pct: float = 0.0
+    total_mass_tonnes: float | None = None
+    est_water_tonnes: float | None = None
+    est_metal_tonnes: float | None = None
+    spin_feasibility: str = "UNKNOWN"
+    has_jwst_spectrum: bool = False
+    next_obs_window: str | None = None
+    radar_obs_window: str | None = None
+    evidence_summary: str = ""
+    references_json: str | None = None
+    caveats_json: str | None = None
+    porkchop_json: str | None = None
+    updated_utc: str = Field(
+        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+    )
+
+
 SCHEMA_SQL = """
 -- Aim 1 Core Tables
 CREATE TABLE IF NOT EXISTS observations (
@@ -199,7 +283,7 @@ CREATE TABLE IF NOT EXISTS triage_events (
     created_utc VARCHAR NOT NULL
 );
 
--- Aim 2 Forward-Compatible Prospecting Hooks (Asteroid Mining)
+-- Aim 2 Prospecting Tables (Asteroid Mining)
 CREATE TABLE IF NOT EXISTS object_spectra (
     spectrum_id VARCHAR PRIMARY KEY,
     designation VARCHAR NOT NULL,
@@ -232,4 +316,50 @@ CREATE TABLE IF NOT EXISTS launch_windows (
     mission_type VARCHAR,
     source_model VARCHAR
 );
+
+CREATE TABLE IF NOT EXISTS mining_prospects (
+    designation VARCHAR PRIMARY KEY,
+    fullname VARCHAR NOT NULL,
+    resource_tier VARCHAR NOT NULL,
+    tax_class VARCHAR NOT NULL,
+    albedo_pv DOUBLE,
+    diameter_m DOUBLE,
+    rot_period_hr DOUBLE,
+    density_kg_m3 DOUBLE,
+    radar_albedo DOUBLE,
+    orbit_condition_code INTEGER,
+    h_mag DOUBLE,
+    a_au DOUBLE,
+    e DOUBLE,
+    inc_deg DOUBLE,
+    earth_moid_au DOUBLE,
+    composition_confidence DOUBLE NOT NULL,
+    resource_value_score DOUBLE NOT NULL,
+    accessibility_score DOUBLE NOT NULL,
+    feasibility_score DOUBLE NOT NULL,
+    mining_score DOUBLE NOT NULL,
+    best_dv_km_s DOUBLE,
+    best_launch_utc VARCHAR,
+    best_arrive_utc VARCHAR,
+    best_tof_days DOUBLE,
+    best_c3_km2_s2 DOUBLE,
+    best_dv_source VARCHAR,
+    n_viable_trajectories INTEGER,
+    synodic_period_yr DOUBLE,
+    water_mass_frac_pct DOUBLE,
+    metal_mass_frac_pct DOUBLE,
+    total_mass_tonnes DOUBLE,
+    est_water_tonnes DOUBLE,
+    est_metal_tonnes DOUBLE,
+    spin_feasibility VARCHAR,
+    has_jwst_spectrum BOOLEAN,
+    next_obs_window VARCHAR,
+    radar_obs_window VARCHAR,
+    evidence_summary VARCHAR,
+    references_json VARCHAR,
+    caveats_json VARCHAR,
+    porkchop_json VARCHAR,
+    updated_utc VARCHAR NOT NULL
+);
 """
+

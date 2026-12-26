@@ -20,12 +20,22 @@ pip install -e ".[roman]"
 # Run offline synthetic injection-recovery + physics test suite
 pytest -v
 
-# Run end-to-end live demo (JPL Scout + MPC NEOCP + Fink LSST + MAST + synthetic JWST/Roman)
+# Run Aim 1 end-to-end live demo (JPL Scout + MPC NEOCP + Fink LSST + MAST + synthetic JWST/Roman)
 asteroid-hunter demo-live --output-html outputs/vetting_report.html
 
-# Launch local interactive vetting server backed by DuckDB
+# Run Aim 2 live mining prospecting scan (NASA JPL NHATS + SBDB + IMCCE SsODNet + MAST JWST + 2027-2036 Lambert)
+asteroid-hunter scan-mining --output-html outputs/mining_report.html
+
+# Launch local interactive FastAPI server (Aim 1 at /, Aim 2 mining dashboard at /mining)
 asteroid-hunter serve --port 8080
 ```
+
+## Aim 2: Asteroid Mining Prospecting
+
+`asteroid-hunter scan-mining` cross-matches NASA JPL **NHATS** accessible NEOs against **SBDB** physical/spectral parameters, **IMCCE SsODNet Datacloud** peer-reviewed literature (majority-vote taxonomy, albedo, bulk density, rotation period), and **STScI MAST** public **JWST** spectra, then computes 2027–2036 Earth-to-asteroid rendezvous launch windows and Δv porkchop grids using a universal-variable 2-body Lambert solver.
+
+- **Explicit X-complex disambiguation:** separates dark carbonaceous P-types ($p_V < 0.085$), moderate-albedo M-metallic candidates ($0.085 \le p_V \le 0.30$), and bright E-enstatite bodies ($p_V > 0.30$), while flagging uncharacterized low-Δv targets honestly as `NEEDS_RECON`.
+- **Transparent 0–100 score:** Accessibility / Δv (0–35) + Resource Value (0–30) + Composition Credibility (0–25) + Spin/Size/Orbit Feasibility (0–10).
 
 ## Hardware Scaling
 

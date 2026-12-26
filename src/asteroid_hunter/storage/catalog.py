@@ -12,7 +12,11 @@ import duckdb
 from asteroid_hunter.storage.schema import (
     SCHEMA_SQL,
     CandidateRecord,
+    LaunchWindowRecord,
+    MiningProspectRecord,
     ObservationRecord,
+    SpectrumRecord,
+    TaxonomyRecord,
     TrackletRecord,
     TriageStatus,
 )
@@ -275,12 +279,222 @@ class CatalogStore:
         cols = [d[0] for d in cur.description]
         return [dict(zip(cols, row)) for row in cur.fetchall()]
 
+    # ------------------------------------------------------------------
+    # Aim 2: Asteroid Mining Prospecting Tables
+    # ------------------------------------------------------------------
+
+    def upsert_taxonomy(self, records: list[TaxonomyRecord]) -> int:
+        if not records:
+            return 0
+        sql = """
+        INSERT OR REPLACE INTO object_taxonomy (
+            designation, tax_class, albedo_pv, radar_albedo,
+            rotation_period_hr, composition_confidence, resource_tier, updated_utc
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        rows = [
+            (
+                r.designation,
+                r.tax_class,
+                r.albedo_pv,
+                r.radar_albedo,
+                r.rotation_period_hr,
+                r.composition_confidence,
+                r.resource_tier,
+                r.updated_utc,
+            )
+            for r in records
+        ]
+        self.conn.executemany(sql, rows)
+        return len(rows)
+
+    def upsert_spectra(self, records: list[SpectrumRecord]) -> int:
+        if not records:
+            return 0
+        sql = """
+        INSERT OR REPLACE INTO object_spectra (
+            spectrum_id, designation, instrument, wavelength_um_json,
+            reflectance_json, band_3um_depth, source_ref, ingested_utc
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        rows = [
+            (
+                r.spectrum_id,
+                r.designation,
+                r.instrument,
+                r.wavelength_um_json,
+                r.reflectance_json,
+                r.band_3um_depth,
+                r.source_ref,
+                r.ingested_utc,
+            )
+            for r in records
+        ]
+        self.conn.executemany(sql, rows)
+        return len(rows)
+
+    def upsert_launch_windows(self, records: list[LaunchWindowRecord]) -> int:
+        if not records:
+            return 0
+        sql = """
+        INSERT OR REPLACE INTO launch_windows (
+            window_id, designation, depart_utc, arrive_utc,
+            delta_v_km_s, tof_days, mission_type, source_model
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        rows = [
+            (
+                r.window_id,
+                r.designation,
+                r.depart_utc,
+                r.arrive_utc,
+                r.delta_v_km_s,
+                r.tof_days,
+                r.mission_type,
+                r.source_model,
+            )
+            for r in records
+        ]
+        self.conn.executemany(sql, rows)
+        return len(rows)
+
+    def upsert_mining_prospects(self, records: list[MiningProspectRecord]) -> int:
+        if not records:
+            return 0
+        sql = """
+        INSERT OR REPLACE INTO mining_prospects (
+            designation, fullname, resource_tier, tax_class, albedo_pv, diameter_m,
+            rot_period_hr, density_kg_m3, radar_albedo, orbit_condition_code,
+            h_mag, a_au, e, inc_deg, earth_moid_au,
+            composition_confidence, resource_value_score, accessibility_score,
+            feasibility_score, mining_score, best_dv_km_s, best_launch_utc,
+            best_arrive_utc, best_tof_days, best_c3_km2_s2, best_dv_source,
+            n_viable_trajectories, synodic_period_yr, water_mass_frac_pct,
+            metal_mass_frac_pct, total_mass_tonnes, est_water_tonnes,
+            est_metal_tonnes, spin_feasibility, has_jwst_spectrum,
+            next_obs_window, radar_obs_window, evidence_summary,
+            references_json, caveats_json, porkchop_json, updated_utc
+        ) VALUES (
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        )
+        """
+        rows = [
+            (
+                r.designation,
+                r.fullname,
+                r.resource_tier,
+                r.tax_class,
+                r.albedo_pv,
+                r.diameter_m,
+                r.rot_period_hr,
+                r.density_kg_m3,
+                r.radar_albedo,
+                r.orbit_condition_code,
+                r.h_mag,
+                r.a_au,
+                r.e,
+                r.inc_deg,
+                r.earth_moid_au,
+                r.composition_confidence,
+                r.resource_value_score,
+                r.accessibility_score,
+                r.feasibility_score,
+                r.mining_score,
+                r.best_dv_km_s,
+                r.best_launch_utc,
+                r.best_arrive_utc,
+                r.best_tof_days,
+                r.best_c3_km2_s2,
+                r.best_dv_source,
+                r.n_viable_trajectories,
+                r.synodic_period_yr,
+                r.water_mass_frac_pct,
+                r.metal_mass_frac_pct,
+                r.total_mass_tonnes,
+                r.est_water_tonnes,
+                r.est_metal_tonnes,
+                r.spin_feasibility,
+                r.has_jwst_spectrum,
+                r.next_obs_window,
+                r.radar_obs_window,
+                r.evidence_summary,
+                r.references_json,
+                r.caveats_json,
+                r.porkchop_json,
+                r.updated_utc,
+            )
+            for r in records
+        ]
+        self.conn.executemany(sql, rows)
+        return len(rows)
+
+    def list_mining_prospects(
+        self,
+        *,
+        resource_tier: str | None = None,
+        max_dv_km_s: float | None = None,
+        min_confidence: float = 0.0,
+        limit: int = 200,
+    ) -> list[MiningProspectRecord]:
+        clauses = ["composition_confidence >= ?"]
+        params: list[Any] = [min_confidence]
+        if resource_tier:
+            clauses.append("resource_tier = ?")
+            params.append(resource_tier)
+        if max_dv_km_s is not None:
+            clauses.append("(best_dv_km_s IS NOT NULL AND best_dv_km_s <= ?)")
+            params.append(max_dv_km_s)
+        where = " AND ".join(clauses)
+        query = f"""
+            SELECT * FROM mining_prospects
+            WHERE {where}
+            ORDER BY mining_score DESC, composition_confidence DESC
+            LIMIT ?
+        """
+        params.append(limit)
+        cur = self.conn.execute(query, params)
+        cols = [d[0] for d in cur.description]
+        return [MiningProspectRecord(**dict(zip(cols, row))) for row in cur.fetchall()]
+
+    def get_launch_windows(self, designation: str) -> list[LaunchWindowRecord]:
+        cur = self.conn.execute(
+            "SELECT * FROM launch_windows WHERE designation = ? ORDER BY depart_utc ASC",
+            [designation],
+        )
+        cols = [d[0] for d in cur.description]
+        return [LaunchWindowRecord(**dict(zip(cols, row))) for row in cur.fetchall()]
+
+    def list_all_launch_windows(self) -> list[LaunchWindowRecord]:
+        cur = self.conn.execute(
+            "SELECT * FROM launch_windows ORDER BY depart_utc ASC, delta_v_km_s ASC"
+        )
+        cols = [d[0] for d in cur.description]
+        return [LaunchWindowRecord(**dict(zip(cols, row))) for row in cur.fetchall()]
+
+    def get_spectra(self, designation: str) -> list[SpectrumRecord]:
+        cur = self.conn.execute(
+            "SELECT * FROM object_spectra WHERE designation = ? ORDER BY ingested_utc DESC",
+            [designation],
+        )
+        cols = [d[0] for d in cur.description]
+        return [SpectrumRecord(**dict(zip(cols, row))) for row in cur.fetchall()]
+
     def export_parquet(self, out_dir: Path | str) -> dict[str, Path]:
-        """Export core tables to Parquet files for downstream notebooks & Aim 2 pipelines."""
+        """Export Aim 1 and Aim 2 tables to Parquet files for downstream notebooks."""
         out = Path(out_dir)
         out.mkdir(parents=True, exist_ok=True)
         exported: dict[str, Path] = {}
-        for table in ("observations", "tracklets", "candidates", "triage_events"):
+        for table in (
+            "observations",
+            "tracklets",
+            "candidates",
+            "triage_events",
+            "object_taxonomy",
+            "object_spectra",
+            "launch_windows",
+            "mining_prospects",
+        ):
             dest = out / f"{table}.parquet"
             self.conn.execute(f"COPY {table} TO '{dest}' (FORMAT PARQUET)")
             exported[table] = dest
@@ -288,7 +502,16 @@ class CatalogStore:
 
     def summary_stats(self) -> dict[str, Any]:
         counts = {}
-        for table in ("observations", "tracklets", "candidates", "triage_events"):
+        for table in (
+            "observations",
+            "tracklets",
+            "candidates",
+            "triage_events",
+            "object_taxonomy",
+            "object_spectra",
+            "launch_windows",
+            "mining_prospects",
+        ):
             counts[table] = self.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
         by_source = dict(
             self.conn.execute(
@@ -300,8 +523,15 @@ class CatalogStore:
                 "SELECT triage_status, COUNT(*) FROM candidates GROUP BY triage_status"
             ).fetchall()
         )
+        by_tier = dict(
+            self.conn.execute(
+                "SELECT resource_tier, COUNT(*) FROM mining_prospects GROUP BY resource_tier"
+            ).fetchall()
+        )
         return {
             "counts": counts,
             "by_source": by_source,
             "by_status": by_status,
+            "by_mining_tier": by_tier,
         }
+

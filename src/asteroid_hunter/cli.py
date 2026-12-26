@@ -11,6 +11,7 @@ from rich.console import Console
 from rich.table import Table
 
 from asteroid_hunter.config import Settings, detect_compute_capabilities
+from asteroid_hunter.dashboard.mining_report import generate_mining_report
 from asteroid_hunter.dashboard.report import generate_vetting_report
 from asteroid_hunter.export.ades import export_ades_psv, export_ades_xml
 from asteroid_hunter.imaging.synthetic import (
@@ -18,12 +19,13 @@ from asteroid_hunter.imaging.synthetic import (
     generate_synthetic_roman_wfi_sequence,
 )
 from asteroid_hunter.ingest.mast import MASTClient
+from asteroid_hunter.mining.pipeline import run_mining_scan
 from asteroid_hunter.pipeline import run_image_detection, run_survey_scan
 from asteroid_hunter.storage.catalog import CatalogStore
 
 app = typer.Typer(
     name="asteroid-hunter",
-    help="Multi-telescope city-killer asteroid detector across Rubin, JWST, Roman, MPC, and JPL.",
+    help="Aim 1 planetary-defense detector & Aim 2 asteroid mining prospector across Rubin, JWST, Roman, NHATS, SBDB, and SsODNet.",
     no_args_is_help=True,
 )
 console = Console()
@@ -279,3 +281,86 @@ def demo_live(
     console.print(f"[bold green]Done![/bold green] Total catalog candidates: {stats['counts']['candidates']}")
     console.print(f"Interactive HTML report: {output_html.resolve()}")
     console.print(f"Parquet export dir:      {list(pq.values())[0].parent}")
+
+
+@app.command("scan-mining")
+def scan_mining(
+    max_dv: float = typer.Option(6.5, help="Max NHATS round-trip delta-v (km/s)"),
+    max_dur: int = typer.Option(450, help="Max NHATS mission duration (days)"),
+    max_enrich: int = typer.Option(34, help="Max top targets to deeply enrich with SsODNet/JWST/Lambert"),
+    porkchop_top_n: int = typer.Option(8, help="Number of top targets to compute full Lambert porkchop grids for"),
+    no_jwst: bool = typer.Option(False, help="Skip MAST JWST NIRSpec archive lookup"),
+    output_html: Optional[Path] = typer.Option(
+        Path("outputs/mining_report.html"), help="Destination HTML mining dashboard"
+    ),
+    data_dir: Optional[Path] = typer.Option(None, help="Override data directory"),
+) -> None:
+    """Run Aim 2 mining prospecting scan (NHATS + SBDB + SsODNet + JWST NIRSpec + 2027-2036 Lambert)."""
+    settings = _load_settings(data_dir)
+    console.print(
+        "[bold cyan]Running Aim 2 Mining Prospecting Scan "
+        "(NASA JPL NHATS + SBDB + IMCCE SsODNet + MAST JWST NIRSpec + Lambert 2027-2036)...[/bold cyan]"
+    )
+    with CatalogStore(settings.db_path) as store:
+        summary = run_mining_scan(
+            settings,
+            store,
+            max_dv_km_s=max_dv,
+            max_dur_days=max_dur,
+            max_enrich=max_enrich,
+            porkchop_top_n=porkchop_top_n,
+            check_jwst=not no_jwst,
+        )
+        top = store.list_mining_prospects(limit=18)
+        if output_html is not None:
+            generate_mining_report(store, output_path=output_html, scan_meta=summary)
+        pq = store.export_parquet(settings.exports_dir / "parquet")
+
+    console.print(
+        f"[green]Aim 2 scan complete:[/green] "
+        f"NHATS pool={summary['nhats_accessible_pool']}, "
+        f"SBDB characterized={summary['sbdb_characterized_pool']}, "
+        f"Enriched={summary['enriched_prospects']}, "
+        f"Windows={summary['launch_windows_stored']}, "
+        f"JWST spectra={summary['jwst_spectra_linked']}"
+    )
+    console.print(f"By resource tier: {summary['by_tier']}")
+    if summary["errors"]:
+        for err in summary["errors"]:
+            console.print(f"[yellow]Warning:[/yellow] {err}")
+
+    tbl = Table(title="Top Asteroid Mining Prospects (Aim 2)")
+    for col in ("Score", "Asteroid", "Tier", "Taxonomy", "Best Δv", "Next Window", "Cred%", "JWST"):
+        tbl.add_column(col)
+    for p in top:
+        tbl.add_row(
+            f"{p.mining_score:.1f}",
+            p.fullname[:26],
+            p.resource_tier,
+            p.tax_class[:22],
+            f"{p.best_dv_km_s:.2f} km/s" if p.best_dv_km_s is not None else "—",
+            p.best_launch_utc or "—",
+            f"{p.composition_confidence:.0f}%",
+            "YES" if p.has_jwst_spectrum else "—",
+        )
+    console.print(tbl)
+    if output_html is not None:
+        console.print(f"[green]Mining dashboard written to:[/green] {output_html.resolve()}")
+    console.print(f"[cyan]Parquet tables exported to:[/cyan] {list(pq.values())[0].parent}")
+
+
+@app.command("mining-report")
+def mining_report(
+    output_html: Path = typer.Option(
+        Path("outputs/mining_report.html"), help="Destination HTML mining dashboard"
+    ),
+    data_dir: Optional[Path] = typer.Option(None, help="Override data directory"),
+) -> None:
+    """Regenerate the Aim 2 interactive HTML mining prospecting dashboard from DuckDB."""
+    settings = _load_settings(data_dir)
+    with CatalogStore(settings.db_path) as store:
+        generate_mining_report(store, output_path=output_html)
+        pq = store.export_parquet(settings.exports_dir / "parquet")
+    console.print(f"[green]Mining HTML dashboard written to:[/green] {output_html.resolve()}")
+    console.print(f"[cyan]Parquet tables exported to:[/cyan] {list(pq.values())[0].parent}")
+

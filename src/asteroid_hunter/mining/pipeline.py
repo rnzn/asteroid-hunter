@@ -1,0 +1,677 @@
+"""End-to-end Aim 2 Asteroid Mining Prospecting Pipeline.
+
+Combines:
+1. NASA JPL NHATS accessible NEO catalog & precomputed round-trip launch trajectories
+2. NASA JPL SBDB physical/spectral database (taxonomy, albedo, diameter, spin, Keplerian elements)
+3. IMCCE SsODNet Datacloud peer-reviewed literature enrichment (density, taxonomy, albedo, citations)
+4. STScI MAST JWST NIRSpec archive lookup (2-5 um hydration & mineral spectra)
+5. Universal-variable 2-body Lambert solver for 2027-2036 rendezvous windows & porkchop grids
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
+from statistics import median
+from typing import Any
+
+from asteroid_hunter.config import Settings
+from asteroid_hunter.mining.composition import ResourceTier, assess_composition
+from asteroid_hunter.mining.sources import (
+    NHATSClient,
+    NHATSTarget,
+    SBDBPhysicalClient,
+    SBDBPhysicalRecord,
+    SsODNetClient,
+    SsODNetEnrichment,
+    fetch_jwst_spectra_batch,
+)
+from asteroid_hunter.mining.windows import (
+    LaunchWindowEstimate,
+    compute_lambert_windows,
+    synodic_period_years,
+)
+from asteroid_hunter.storage.catalog import CatalogStore
+from asteroid_hunter.storage.schema import (
+    LaunchWindowRecord,
+    MiningProspectRecord,
+    SpectrumRecord,
+    TaxonomyRecord,
+)
+
+# Earliest future departure date to consider for forward mission planning
+MIN_FUTURE_DEPART_UTC = "2027-01-01"
+
+# Well-studied benchmark NEOs across carbonaceous (water), metallic (M-candidate), silicate, and recon tiers
+BENCHMARK_DESIGNATIONS: tuple[str, ...] = (
+    "101955",  # Bennu (B-type hydrated carbonaceous, OSIRIS-REx)
+    "162173",  # Ryugu (Cb/Cg-type hydrated carbonaceous, Hayabusa2)
+    "341843",  # 2008 EV5 (B-type hydrated carbonaceous)
+    "4660",  # Nereus (Xe-type ultra-accessible)
+    "6178",  # 1986 DA (Radar-confirmed metallic NEA; X/M-candidate p_V=0.15)
+    "85990",  # 1999 JV6 (Xk moderate-albedo M-candidate, a=1.01 AU)
+    "48603",  # 1995 BC2 (X moderate-albedo M-candidate, p_V=0.227)
+    "3554",  # Amun (X/D-type NEA)
+    "99942",  # Apophis (Sq-type, 2029 close approach)
+    "433",  # Eros (S-type NEAR Shoemaker)
+    "25143",  # Itokawa (S(IV)/Sq-type Hayabusa)
+    "65803",  # Didymos (S/Xk-type DART binary, public JWST NIRSpec!)
+    "10302",  # 1989 ML (X-type low-dv classic)
+    "1943",  # Anteros (L-type low-dv)
+    "2100",  # Ra-Shalom (Xc/C-type carbonaceous)
+    "3200",  # Phaethon (B-type, public JWST NIRSpec!)
+    "469219",  # Kamo'oalewa (2016 HO3 Earth quasi-satellite, Tianwen-2)
+    "2000 SG344",  # Ultra-low dv NHATS target needing composition recon
+)
+
+
+def _extract_proper_name(fullname: str) -> str | None:
+    """Extract proper asteroid name from SBDB/NHATS fullname like '101955 Bennu (1999 RQ36)'."""
+    cleaned = re.sub(r"\([^)]*\)", "", fullname).strip()
+    parts = cleaned.split()
+    if len(parts) >= 2 and parts[0].isdigit():
+        name = " ".join(parts[1:]).strip()
+        if len(name) >= 4 and not re.match(r"^\d{4}\s+[A-Z]", name):
+            return name
+    return None
+
+
+def _extract_provisional(fullname: str) -> str | None:
+    m = re.search(r"\(([^)]+)\)", fullname)
+    return m.group(1).strip() if m else None
+
+
+def _jwst_candidate_tokens(designation: str, fullname: str) -> list[str]:
+    """Build exact uppercase MAST CAOM target_name candidates for an asteroid."""
+    tokens: list[str] = []
+    proper = _extract_proper_name(fullname)
+    if proper:
+        ascii_name = re.sub(r"[^A-Za-z0-9 \-]+", "", proper).strip().upper()
+        if len(ascii_name) >= 4:
+            tokens.append(ascii_name)
+            if designation.isdigit():
+                tokens.append(f"{designation} {ascii_name}")
+    prov = _extract_provisional(fullname)
+    if prov and len(prov) >= 6:
+        tokens.append(prov.upper())
+    if not designation.isdigit() and len(designation) >= 6:
+        tokens.append(designation.upper())
+    return tokens
+
+
+def _estimate_diameter_m(
+    nhats: NHATSTarget | None,
+    sbdb: SBDBPhysicalRecord | None,
+    ssodnet: SsODNetEnrichment | None,
+    albedo_pv: float | None,
+    h_mag: float | None,
+) -> float | None:
+    """Resolve best available diameter in meters from direct measurements or H-mag + albedo."""
+    if sbdb and sbdb.diameter_km and sbdb.diameter_km > 0:
+        return round(sbdb.diameter_km * 1000.0, 1)
+    if ssodnet and ssodnet.diameters_km:
+        return round(float(median(ssodnet.diameters_km)) * 1000.0, 1)
+    if h_mag is not None and albedo_pv is not None and albedo_pv > 0.005:
+        d_km = (1329.0 / (albedo_pv**0.5)) * (10.0 ** (-0.2 * h_mag))
+        return round(d_km * 1000.0, 1)
+    if nhats and nhats.min_size_m and nhats.max_size_m:
+        return round((nhats.min_size_m * nhats.max_size_m) ** 0.5, 1)
+    if h_mag is not None:
+        # Fallback nominal p_V = 0.14
+        d_km = (1329.0 / (0.14**0.5)) * (10.0 ** (-0.2 * h_mag))
+        return round(d_km * 1000.0, 1)
+    return None
+
+
+def _compute_mining_score(
+    *,
+    best_dv_km_s: float | None,
+    resource_value_score: float,
+    composition_confidence: float,
+    spin_feasibility: str,
+    diameter_m: float | None,
+    orbit_condition_code: int | None,
+) -> tuple[float, float, float]:
+    """Compute transparent 0-100 mining prospect score + (accessibility_pts, feasibility_pts).
+
+    Weighting:
+    - Accessibility (delta-v):      0 - 35 pts
+    - Intrinsic Resource Value:     0 - 30 pts
+    - Composition Credibility:      0 - 25 pts
+    - Physical / Spin Feasibility:  0 - 10 pts
+    """
+    if best_dv_km_s is None:
+        acc_pts = 0.0
+    else:
+        acc_pts = max(0.0, min(35.0, 35.0 * (10.5 - best_dv_km_s) / (10.5 - 4.0)))
+
+    res_pts = max(0.0, min(30.0, 0.30 * resource_value_score))
+    cred_pts = max(0.0, min(25.0, 0.25 * composition_confidence))
+
+    # Physical & operational feasibility (0-10 pts)
+    spin_pts = {
+        "BENIGN": 5.0,
+        "SLOW_TUMBLER": 3.5,
+        "UNKNOWN": 2.0,
+        "FAST_MONOLITH": 0.5,
+    }.get(spin_feasibility, 2.0)
+
+    if diameter_m is None:
+        size_pts = 1.0
+    elif 20.0 <= diameter_m <= 2500.0:
+        size_pts = 3.0
+    elif diameter_m > 2500.0:
+        size_pts = 2.5
+    elif diameter_m >= 10.0:
+        size_pts = 1.5
+    else:
+        size_pts = 0.5
+
+    if orbit_condition_code is not None and orbit_condition_code <= 1:
+        occ_pts = 2.0
+    elif orbit_condition_code is not None and orbit_condition_code <= 3:
+        occ_pts = 1.0
+    else:
+        occ_pts = 0.0
+
+    feas_pts = min(10.0, spin_pts + size_pts + occ_pts)
+    total = round(min(100.0, acc_pts + res_pts + cred_pts + feas_pts), 1)
+    return total, round(acc_pts, 1), round(feas_pts, 1)
+
+
+def _parse_nhats_window(
+    designation: str, traj: dict[str, Any] | None, label: str
+) -> LaunchWindowRecord | None:
+    if not traj or not isinstance(traj, dict):
+        return None
+    launch = str(traj.get("launch") or "").strip()
+    dv = traj.get("dv_total")
+    dur_out = traj.get("dur_out")
+    dur_total = traj.get("dur_total")
+    if not launch or dv is None:
+        return None
+    if launch[:10] < MIN_FUTURE_DEPART_UTC:
+        # Ignore historical pre-2027 trajectories (e.g. 2020-2026) for forward mission planning
+        return None
+    try:
+        dv_f = float(dv)
+        tof_out = float(dur_out) if dur_out is not None else float(dur_total or 180.0) / 2.0
+        dep_dt = datetime.strptime(launch[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        arr_dt = dep_dt + timedelta(days=int(round(tof_out)))
+        arr_str = arr_dt.strftime("%Y-%m-%d")
+    except Exception:
+        return None
+
+    return LaunchWindowRecord(
+        window_id=f"NHATS:{designation}:{label}:{launch[:10]}",
+        designation=designation,
+        depart_utc=launch[:10],
+        arrive_utc=arr_str,
+        delta_v_km_s=round(dv_f, 3),
+        tof_days=round(float(dur_total or tof_out), 1),
+        mission_type="NHATS_ROUNDTRIP",
+        source_model="NASA_JPL_NHATS",
+    )
+
+
+def _select_tax_class(
+    sbdb: SBDBPhysicalRecord | None, ssodnet: SsODNetEnrichment | None
+) -> str | None:
+    """Choose the highest-priority spectral taxonomic class (SBDB Bus-DeMeo > SsODNet consensus > Tholen)."""
+    if sbdb and sbdb.spec_b:
+        return sbdb.spec_b
+    if ssodnet and ssodnet.tax_classes:
+        # Majority vote across peer-reviewed SsODNet literature (tie-break: Mahlke > Bus-DeMeo > Tholen)
+        from collections import Counter
+
+        counts = Counter(ssodnet.tax_classes)
+        scheme_rank = {"mahlke": 3, "bus-demeo": 2, "smass": 2, "bus": 2, "tholen": 1}
+        best_rank_for_cls: dict[str, int] = {}
+        for cls, scheme in zip(ssodnet.tax_classes, ssodnet.tax_schemes):
+            r = max((v for k, v in scheme_rank.items() if k in scheme.lower()), default=0)
+            best_rank_for_cls[cls] = max(best_rank_for_cls.get(cls, 0), r)
+        best_cls = max(
+            counts.keys(),
+            key=lambda c: (counts[c], best_rank_for_cls.get(c, 0)),
+        )
+        return best_cls
+    if sbdb and sbdb.spec_t:
+        return sbdb.spec_t
+    return None
+
+
+def _enrich_single_target(
+    designation: str,
+    nhats_row: NHATSTarget | None,
+    sbdb_row: SBDBPhysicalRecord | None,
+    nhats_client: NHATSClient,
+    ssodnet_client: SsODNetClient,
+    jwst_hits: list[dict[str, Any]],
+    *,
+    compute_porkchop: bool = False,
+) -> tuple[
+    MiningProspectRecord,
+    TaxonomyRecord,
+    list[SpectrumRecord],
+    list[LaunchWindowRecord],
+]:
+    fullname = (
+        (sbdb_row.full_name if sbdb_row else None)
+        or (nhats_row.fullname if nhats_row else None)
+        or designation
+    )
+
+    # 1. Live per-target enrichments (NHATS detail, SsODNet literature)
+    nhats_detail = nhats_client.fetch_target_detail(designation)
+    ssodnet = ssodnet_client.fetch_enrichment(designation)
+
+    # 2. Merge physical measurements
+    tax_raw = _select_tax_class(sbdb_row, ssodnet)
+    albedo_pv: float | None = None
+    if sbdb_row and sbdb_row.albedo is not None:
+        albedo_pv = sbdb_row.albedo
+    elif ssodnet.albedos:
+        albedo_pv = round(float(median(ssodnet.albedos)), 4)
+
+    density_kg_m3: float | None = (
+        round(float(median(ssodnet.densities_kg_m3)), 1) if ssodnet.densities_kg_m3 else None
+    )
+    rot_per_hr: float | None = None
+    if sbdb_row and sbdb_row.rot_per_hr is not None:
+        rot_per_hr = sbdb_row.rot_per_hr
+    elif ssodnet.rot_periods_hr:
+        rot_per_hr = round(float(median(ssodnet.rot_periods_hr)), 3)
+
+    h_mag = (sbdb_row.h_mag if sbdb_row and sbdb_row.h_mag is not None else None) or (
+        nhats_row.h_mag if nhats_row else None
+    )
+    diam_m = _estimate_diameter_m(nhats_row, sbdb_row, ssodnet, albedo_pv, h_mag)
+    occ = (
+        sbdb_row.condition_code
+        if sbdb_row and sbdb_row.condition_code is not None
+        else (nhats_row.occ if nhats_row else None)
+    )
+
+    # 3. Composition & Credibility Assessment
+    comp = assess_composition(
+        tax_class=tax_raw,
+        albedo_pv=albedo_pv,
+        diameter_m=diam_m,
+        density_kg_m3=density_kg_m3,
+        rot_period_hr=rot_per_hr,
+        radar_albedo=None,
+        has_jwst_spectrum=bool(jwst_hits),
+        n_literature_refs=len(ssodnet.references),
+        orbit_condition_code=occ,
+    )
+
+    # 4. Launch Windows: Future (>= 2027-01-01) NASA JPL NHATS + 2027-2036 Lambert 2-body solver
+    window_records: list[LaunchWindowRecord] = []
+    nhats_best_dv: float | None = None
+    nhats_best_launch: str | None = None
+    nhats_best_arrive: str | None = None
+    nhats_best_tof: float | None = None
+    nhats_best_c3: float | None = None
+    n_via = nhats_row.n_via_traj if nhats_row else 0
+    next_obs_window: str | None = None
+    radar_obs_window: str | None = None
+
+    if nhats_detail:
+        n_via = int(nhats_detail.get("n_via_traj") or n_via)
+        obs_s = nhats_detail.get("obs_start") or (nhats_row.next_obs_start if nhats_row else None)
+        obs_e = nhats_detail.get("obs_end") or (nhats_row.next_obs_end if nhats_row else None)
+        obs_m = nhats_detail.get("obs_mag") or (nhats_row.next_obs_mag if nhats_row else None)
+        if obs_s:
+            next_obs_window = f"{obs_s} to {obs_e or '?'} (V~{obs_m})" if obs_m else f"{obs_s} to {obs_e or '?'}"
+        rad_g = nhats_detail.get("radar_obs_g") or (nhats_row.radar_obs_goldstone if nhats_row else None)
+        rad_snr = nhats_detail.get("radar_snr_g") or (nhats_row.radar_snr_goldstone if nhats_row else None)
+        if rad_g:
+            radar_obs_window = f"Goldstone {rad_g} (SNR {rad_snr})" if rad_snr else f"Goldstone {rad_g}"
+
+        w_dv = _parse_nhats_window(designation, nhats_detail.get("min_dv_traj"), "min_dv")
+        w_dur = _parse_nhats_window(designation, nhats_detail.get("min_dur_traj"), "min_dur")
+        future_nhats = [w for w in (w_dv, w_dur) if w is not None]
+        if w_dv:
+            window_records.append(w_dv)
+        if w_dur and (w_dv is None or w_dur.depart_utc != w_dv.depart_utc):
+            window_records.append(w_dur)
+
+        if future_nhats:
+            best_nh = min(future_nhats, key=lambda w: w.delta_v_km_s)
+            nhats_best_dv = best_nh.delta_v_km_s
+            nhats_best_launch = best_nh.depart_utc
+            nhats_best_arrive = best_nh.arrive_utc
+            nhats_best_tof = best_nh.tof_days
+            traj_src = nhats_detail.get("min_dv_traj") if best_nh == w_dv else nhats_detail.get("min_dur_traj")
+            c3_raw = (traj_src or {}).get("c3")
+            if c3_raw is not None:
+                try:
+                    nhats_best_c3 = round(float(c3_raw), 2)
+                except Exception:
+                    pass
+
+    lambert_windows: list[LaunchWindowEstimate] = []
+    porkchop: dict[str, Any] | None = None
+    if (
+        sbdb_row
+        and sbdb_row.a_au is not None
+        and sbdb_row.e is not None
+        and sbdb_row.inc_deg is not None
+        and sbdb_row.om_deg is not None
+        and sbdb_row.w_deg is not None
+        and sbdb_row.ma_deg is not None
+        and sbdb_row.epoch_mjd is not None
+    ):
+        lambert_windows, porkchop = compute_lambert_windows(
+            a_au=sbdb_row.a_au,
+            e=sbdb_row.e,
+            inc_deg=sbdb_row.inc_deg,
+            om_deg=sbdb_row.om_deg,
+            w_deg=sbdb_row.w_deg,
+            ma_deg=sbdb_row.ma_deg,
+            epoch_mjd=sbdb_row.epoch_mjd,
+            start_mjd=61406.0,  # 2027-01-01
+            years=9.0,  # 2027-2036
+            dep_step_days=28.0 if compute_porkchop else 35.0,
+            tof_days_grid=(100, 140, 180, 220, 260, 310, 360)
+            if compute_porkchop
+            else (120, 170, 220, 280, 340),
+            max_windows=5,
+            return_porkchop=compute_porkchop,
+        )
+        for lw in lambert_windows:
+            window_records.append(
+                LaunchWindowRecord(
+                    window_id=f"LAMBERT:{designation}:{lw.depart_utc}:{int(lw.tof_days)}",
+                    designation=designation,
+                    depart_utc=lw.depart_utc,
+                    arrive_utc=lw.arrive_utc,
+                    delta_v_km_s=lw.dv_total_km_s,
+                    tof_days=lw.tof_days,
+                    mission_type=lw.mission_type,
+                    source_model=lw.source_model,
+                )
+            )
+
+    # Choose primary best future delta-v (prefer future NHATS round-trip, else 2027-2036 Lambert 1-way)
+    best_lambert = min(lambert_windows, key=lambda w: w.dv_total_km_s) if lambert_windows else None
+    best_dv_km_s: float | None = None
+    best_launch_utc: str | None = None
+    best_arrive_utc: str | None = None
+    best_tof_days: float | None = None
+    best_c3: float | None = None
+    best_dv_source: str | None = None
+
+    if nhats_best_dv is not None and (
+        best_lambert is None or nhats_best_dv <= best_lambert.dv_total_km_s + 0.6
+    ):
+        best_dv_km_s = round(nhats_best_dv, 3)
+        best_launch_utc = nhats_best_launch
+        best_arrive_utc = nhats_best_arrive
+        best_tof_days = nhats_best_tof
+        best_c3 = nhats_best_c3 if nhats_best_c3 is not None else (best_lambert.c3_km2_s2 if best_lambert else None)
+        best_dv_source = "NASA_JPL_NHATS (round-trip)"
+    elif best_lambert is not None:
+        best_dv_km_s = best_lambert.dv_total_km_s
+        best_launch_utc = best_lambert.depart_utc
+        best_arrive_utc = best_lambert.arrive_utc
+        best_tof_days = best_lambert.tof_days
+        best_c3 = best_lambert.c3_km2_s2
+        best_dv_source = "LAMBERT_2BODY (1-way rendezvous)"
+    elif nhats_row and nhats_row.min_dv_km_s is not None:
+        # Uncharacterized NHATS target without SBDB orbital elements & historical min_dv_traj
+        best_dv_km_s = round(nhats_row.min_dv_km_s, 3)
+        best_tof_days = float(nhats_row.min_dv_dur_days) if nhats_row.min_dv_dur_days else None
+        best_dv_source = "NASA_JPL_NHATS (catalog)"
+
+    syn_yr = synodic_period_years(sbdb_row.a_au) if (sbdb_row and sbdb_row.a_au) else None
+
+    mining_score, acc_score, feas_score = _compute_mining_score(
+        best_dv_km_s=best_dv_km_s,
+        resource_value_score=comp.resource_value_score,
+        composition_confidence=comp.composition_confidence,
+        spin_feasibility=comp.spin_feasibility,
+        diameter_m=diam_m,
+        orbit_condition_code=occ,
+    )
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    prospect = MiningProspectRecord(
+        designation=designation,
+        fullname=fullname,
+        resource_tier=comp.resource_tier.value,
+        tax_class=comp.tax_class,
+        albedo_pv=albedo_pv,
+        diameter_m=diam_m,
+        rot_period_hr=rot_per_hr,
+        density_kg_m3=density_kg_m3,
+        radar_albedo=None,
+        orbit_condition_code=occ,
+        h_mag=h_mag,
+        a_au=sbdb_row.a_au if sbdb_row else None,
+        e=sbdb_row.e if sbdb_row else None,
+        inc_deg=sbdb_row.inc_deg if sbdb_row else None,
+        earth_moid_au=sbdb_row.moid_au if sbdb_row else None,
+        composition_confidence=comp.composition_confidence,
+        resource_value_score=comp.resource_value_score,
+        accessibility_score=acc_score,
+        feasibility_score=feas_score,
+        mining_score=mining_score,
+        best_dv_km_s=best_dv_km_s,
+        best_launch_utc=best_launch_utc,
+        best_arrive_utc=best_arrive_utc,
+        best_tof_days=best_tof_days,
+        best_c3_km2_s2=best_c3,
+        best_dv_source=best_dv_source,
+        n_viable_trajectories=n_via,
+        synodic_period_yr=syn_yr,
+        water_mass_frac_pct=comp.water_mass_frac_pct,
+        metal_mass_frac_pct=comp.metal_mass_frac_pct,
+        total_mass_tonnes=comp.total_mass_tonnes,
+        est_water_tonnes=comp.est_water_tonnes,
+        est_metal_tonnes=comp.est_metal_tonnes,
+        spin_feasibility=comp.spin_feasibility,
+        has_jwst_spectrum=bool(jwst_hits),
+        next_obs_window=next_obs_window,
+        radar_obs_window=radar_obs_window,
+        evidence_summary=comp.evidence_summary,
+        references_json=json.dumps(ssodnet.references),
+        caveats_json=json.dumps(comp.caveats),
+        porkchop_json=json.dumps(porkchop) if porkchop else None,
+        updated_utc=now_iso,
+    )
+
+    taxonomy = TaxonomyRecord(
+        designation=designation,
+        tax_class=comp.tax_class,
+        albedo_pv=albedo_pv,
+        radar_albedo=None,
+        rotation_period_hr=rot_per_hr,
+        composition_confidence=comp.composition_confidence,
+        resource_tier=comp.resource_tier.value,
+        updated_utc=now_iso,
+    )
+
+    spectra: list[SpectrumRecord] = []
+    for hit in jwst_hits[:3]:
+        obs_id = str(hit.get("obs_id") or hit.get("target_name") or "jwst_spec")
+        inst = str(hit.get("instrument_name") or "JWST/NIRSpec")
+        filt = str(hit.get("filters") or "")
+        spectra.append(
+            SpectrumRecord(
+                spectrum_id=f"JWST_CAOM:{designation}:{obs_id}",
+                designation=designation,
+                instrument=f"JWST {inst} ({filt})".strip(" ()"),
+                source_ref=f"MAST Prog {hit.get('proposal_id')} ({hit.get('target_name')})",
+                ingested_utc=now_iso,
+            )
+        )
+
+    return prospect, taxonomy, spectra, window_records
+
+
+def run_mining_scan(
+    settings: Settings,
+    store: CatalogStore,
+    *,
+    max_dv_km_s: float = 6.5,
+    max_dur_days: int = 450,
+    max_occ: int = 5,
+    max_enrich: int = 34,
+    porkchop_top_n: int = 10,
+    check_jwst: bool = True,
+) -> dict[str, Any]:
+    """Run the full Aim 2 asteroid mining prospecting scan and persist results into DuckDB."""
+    nhats_client = NHATSClient(settings)
+    sbdb_client = SBDBPhysicalClient(settings)
+    ssodnet_client = SsODNetClient(settings)
+
+    errors: list[str] = []
+    nhats_targets: list[NHATSTarget] = []
+    sbdb_map: dict[str, SBDBPhysicalRecord] = {}
+
+    try:
+        nhats_targets = nhats_client.fetch_accessible_targets(
+            max_dv_km_s=max_dv_km_s,
+            max_dur_days=max_dur_days,
+            max_occ=max_occ,
+        )
+    except Exception as exc:
+        errors.append(f"NHATS bulk query failed: {exc}")
+
+    try:
+        sbdb_map = sbdb_client.fetch_characterized_neos(limit=3000)
+    except Exception as exc:
+        errors.append(f"SBDB characterized NEO query failed: {exc}")
+
+    nhats_by_des: dict[str, NHATSTarget] = {t.designation: t for t in nhats_targets}
+
+    def _find_sbdb(t: NHATSTarget) -> SBDBPhysicalRecord | None:
+        if t.designation in sbdb_map:
+            return sbdb_map[t.designation]
+        prov = _extract_provisional(t.fullname)
+        if prov and prov in sbdb_map:
+            return sbdb_map[prov]
+        return None
+
+    # Build prioritized shortlist for deep enrichment
+    char_nhats: list[tuple[str, NHATSTarget | None, SBDBPhysicalRecord | None, int]] = []
+    unchar_nhats: list[tuple[str, NHATSTarget | None, SBDBPhysicalRecord | None]] = []
+
+    for nt in nhats_targets:
+        sb = _find_sbdb(nt)
+        if sb is not None:
+            has_spec = 0 if (sb.spec_b or sb.spec_t) else 1
+            char_nhats.append((nt.designation, nt, sb, has_spec))
+        else:
+            unchar_nhats.append((nt.designation, nt, None))
+
+    char_nhats.sort(key=lambda item: (item[3], item[1].min_dv_km_s or 99.0))
+
+    selected: dict[str, tuple[NHATSTarget | None, SBDBPhysicalRecord | None]] = {}
+
+    # A. Add benchmarks first so famous metallic/hydrated/sample-return baselines are always present
+    for des in BENCHMARK_DESIGNATIONS:
+        sb = sbdb_map.get(des)
+        nt = nhats_by_des.get(des)
+        if sb is not None or nt is not None:
+            selected[des] = (nt, sb)
+
+    # B. Add characterized NHATS gems (lowest dv with measured taxonomy/albedo)
+    for des, nt, sb, _ in char_nhats:
+        if len(selected) >= max_enrich - 6:
+            break
+        if des not in selected:
+            selected[des] = (nt, sb)
+
+    # C. Add top 6 ultra-low delta-v uncharacterized NHATS targets (honest NEEDS_RECON contrast)
+    added_recon = 0
+    for des, nt, sb in unchar_nhats:
+        if added_recon >= 6 or len(selected) >= max_enrich:
+            break
+        if des not in selected:
+            selected[des] = (nt, sb)
+            added_recon += 1
+
+    # Single fast batch query to STScI MAST CAOM for public JWST spectra across all selected targets
+    jwst_map: dict[str, list[dict[str, Any]]] = {}
+    if check_jwst and selected:
+        token_map: dict[str, list[str]] = {}
+        for des, (nt, sb) in selected.items():
+            fname = (sb.full_name if sb else None) or (nt.fullname if nt else None) or des
+            toks = _jwst_candidate_tokens(des, fname)
+            if toks:
+                token_map[des] = toks
+        jwst_map = fetch_jwst_spectra_batch(token_map)
+
+    # Prioritize porkchop grid generation for top characterized/benchmark targets
+    porkchop_targets: set[str] = set()
+    for des in ("101955", "162173", "341843", "4660", "85990", "6178", "99942", "65803", "10302", "469219"):
+        if des in selected and len(porkchop_targets) < porkchop_top_n:
+            porkchop_targets.add(des)
+    for des, (nt, sb) in selected.items():
+        if len(porkchop_targets) >= porkchop_top_n:
+            break
+        if sb is not None:
+            porkchop_targets.add(des)
+
+    prospects: list[MiningProspectRecord] = []
+    taxonomies: list[TaxonomyRecord] = []
+    all_spectra: list[SpectrumRecord] = []
+    all_windows: list[LaunchWindowRecord] = []
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futs = {
+            pool.submit(
+                _enrich_single_target,
+                des,
+                nt,
+                sb,
+                nhats_client,
+                ssodnet_client,
+                jwst_map.get(des, []),
+                compute_porkchop=(des in porkchop_targets),
+            ): des
+            for des, (nt, sb) in selected.items()
+        }
+        for fut in as_completed(futs):
+            des = futs[fut]
+            try:
+                p, t, s_list, w_list = fut.result()
+                prospects.append(p)
+                taxonomies.append(t)
+                all_spectra.extend(s_list)
+                all_windows.extend(w_list)
+            except Exception as exc:
+                errors.append(f"Enrichment failed for {des}: {exc}")
+
+    prospects.sort(key=lambda r: (-r.mining_score, -r.composition_confidence, r.best_dv_km_s or 99.0))
+
+    # Clear stale pre-2027 windows for refreshed designations before inserting clean future windows
+    store.conn.execute("DELETE FROM launch_windows")
+    store.conn.execute("DELETE FROM mining_prospects")
+    store.conn.execute("DELETE FROM object_taxonomy")
+    store.conn.execute("DELETE FROM object_spectra")
+
+    store.upsert_taxonomy(taxonomies)
+    store.upsert_spectra(all_spectra)
+    store.upsert_launch_windows(all_windows)
+    store.upsert_mining_prospects(prospects)
+
+    by_tier: dict[str, int] = {}
+    for p in prospects:
+        by_tier[p.resource_tier] = by_tier.get(p.resource_tier, 0) + 1
+
+    return {
+        "nhats_accessible_pool": len(nhats_targets),
+        "sbdb_characterized_pool": len({r.pdes for r in sbdb_map.values()}),
+        "nhats_sbdb_overlap": len(char_nhats),
+        "enriched_prospects": len(prospects),
+        "launch_windows_stored": len(all_windows),
+        "jwst_spectra_linked": len(all_spectra),
+        "by_tier": by_tier,
+        "errors": errors,
+    }
+

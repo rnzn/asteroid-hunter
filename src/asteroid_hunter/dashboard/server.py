@@ -7,6 +7,7 @@ from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel
 
 from asteroid_hunter.config import Settings
+from asteroid_hunter.dashboard.mining_report import generate_mining_report
 from asteroid_hunter.dashboard.report import generate_vetting_report
 from asteroid_hunter.export.ades import export_ades_psv, export_ades_xml
 from asteroid_hunter.storage.catalog import CatalogStore
@@ -23,15 +24,36 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     cfg.ensure_dirs()
 
     app = FastAPI(
-        title="Asteroid Hunter Vetting Server",
-        version="0.1.0",
-        description="Interactive planetary-defense candidate triage & MPC ADES export server.",
+        title="Asteroid Hunter Vetting & Mining Server",
+        version="0.2.0",
+        description="Interactive planetary-defense candidate triage, MPC ADES export, and Aim 2 asteroid mining prospecting.",
     )
 
     @app.get("/", response_class=HTMLResponse)
     def dashboard_home() -> str:
         with CatalogStore(cfg.db_path) as store:
             return generate_vetting_report(store, live_server_mode=True)
+
+    @app.get("/mining", response_class=HTMLResponse)
+    def mining_dashboard() -> str:
+        with CatalogStore(cfg.db_path) as store:
+            return generate_mining_report(store)
+
+    @app.get("/api/mining/prospects")
+    def list_mining_prospects(
+        resource_tier: str | None = None,
+        max_dv_km_s: float | None = None,
+        min_confidence: float = Query(0.0, ge=0.0, le=100.0),
+        limit: int = Query(100, ge=1, le=500),
+    ) -> list[dict]:
+        with CatalogStore(cfg.db_path) as store:
+            rows = store.list_mining_prospects(
+                resource_tier=resource_tier,
+                max_dv_km_s=max_dv_km_s,
+                min_confidence=min_confidence,
+                limit=limit,
+            )
+            return [r.model_dump() for r in rows]
 
     @app.get("/api/stats")
     def get_stats() -> dict:
@@ -81,3 +103,4 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return updated.model_dump()
 
     return app
+
